@@ -130,6 +130,7 @@ for (const [path, body] of Object.entries(next.writeFiles || {})) {
     if (!next.ignoreWriteErrors) throw error
   }
 }
+for (const path of next.removeFiles || []) unlinkSync(resolve(process.cwd(), path))
 
 if (next.commitOwnWork) commitOwnWork(String(next.commitOwnWork))
 

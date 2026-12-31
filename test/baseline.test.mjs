@@ -562,7 +562,9 @@ function run(f, args, responses, extraEnv = {}) {
     env.TEMP = env.TMPDIR
     env.TMP = env.TMPDIR
   }
-  return spawnSync(process.execPath, ['caw.mjs', ...args], { cwd: f.root, encoding: 'utf8', env })
+  const invocation = Array.isArray(args) ? [process.execPath, ['caw.mjs', ...args]]
+    : ['bash', ['-c', args]]
+  return spawnSync(...invocation, { cwd: f.root, encoding: 'utf8', env })
 }
 
 function calls(f) {
@@ -7021,7 +7023,7 @@ test('expired credential recovery advice follows the stopped role and current tr
     {
       name: 'clean executor', command: ['build', '--no-full'], task,
       responses: [{ role: 'executor', status: 1, stderr: 'credentials rejected' }],
-      advice: /node caw\.mjs build/,
+      advice: /node caw\.mjs build --no-full$/m,
       absent: /same command again|planning stage reuses/,
     },
     {
@@ -7072,6 +7074,115 @@ test('expired credential recovery advice follows the stopped role and current tr
       provider: 'test-claude', task: scenario.task || null,
     })
   }
+})
+
+const credentialFailure = (role, writeFiles) => ({
+  role, writeFiles, status: 1, stderr: 'credentials rejected',
+})
+const credentialTestEnv = { CAW_TEST_REVIEWER_NO_BOUNDARY: '1' }
+const quotedRecoveryTask = "001_review (owner's notes).md"
+const queueRecoveryTask = (f, task) => {
+  mkdirSync(join(f.root, '.caw-tasks'), { recursive: true })
+  writeFileSync(join(f.root, '.caw-tasks', task), '---\ntitle: Task\n---\n\nDo it.\n')
+}
+const recoveryCommand = (result) => result.stderr.match(/^    (node caw\.mjs .+)$/m)?.[1]
+const recoveryDelivery = (path = 'src/output.txt') => ({
+  role: 'executor', writeFiles: { [path]: 'done\n' }, envelope: envelope(delivery('done')),
+})
+const recoveryApproval = { role: 'reviewer', envelope: envelope(verdict()) }
+
+for (const commandName of ['review', 'round']) {
+  test(`credential recovery executes quoted ${commandName} and enforces the outstanding full gate`, () => {
+    const f = fixture({ git: true, gateFull: 'exit "${CAW_TEST_FULL_STATUS:-1}"' })
+    queueRecoveryTask(f, quotedRecoveryTask)
+    const start = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: f.root, encoding: 'utf8' }).trim()
+    const responses = commandName === 'review'
+      ? [recoveryDelivery(), credentialFailure('reviewer')]
+      : [credentialFailure('executor', { 'src/output.txt': 'partial\n' })]
+    const stopped = run(f, ['build'], responses, credentialTestEnv)
+    assert.equal(stopped.status, 1)
+    assert.match(stopped.stderr, /could not authenticate/)
+    const command = recoveryCommand(stopped)
+    assert.ok(command?.startsWith(`node caw.mjs ${commandName} `))
+    const recoveredResponses = commandName === 'review'
+      ? [recoveryApproval] : [recoveryDelivery(), recoveryApproval]
+    const resumed = run(f, command, recoveredResponses, credentialTestEnv)
+    assert.equal(resumed.status, 1, resumed.stdout + resumed.stderr)
+    assert.match(resumed.stdout, /committed/)
+    assert.match(resumed.stderr, /full gate is RED/)
+    assert.ok(resumed.stderr.includes(`git bisect start HEAD ${start}`))
+    assert.equal(existsSync(join(f.root, '.caw-tasks', quotedRecoveryTask)), false)
+    if (commandName === 'review') {
+      const skip = run(f, ['build', '--no-full'], [], credentialTestEnv)
+      assert.match(skip.stderr, /resume without --no-full/)
+      const retry = run(f, ['build'], [], { ...credentialTestEnv, CAW_TEST_FULL_STATUS: '0' })
+      assert.equal(retry.status, 0, retry.stdout + retry.stderr)
+      assert.match(retry.stdout, /· full gate:/)
+      assert.equal(existsSync(join(f.root, '.caw-tasks', '.pending-build-gate.json')), false)
+    }
+  })
+}
+
+test('credential recovery from a dirty executor preserves the original build range across tasks', () => {
+  const f = fixture({ git: true, gateFull: 'exit 1' })
+  for (const task of ['001_first.md', '002_second.md', '003_third.md']) queueRecoveryTask(f, task)
+  const start = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: f.root, encoding: 'utf8' }).trim()
+  const stopped = run(f, ['build'], [recoveryDelivery('src/first.txt'), recoveryApproval,
+    credentialFailure('executor', { 'src/second.txt': 'partial\n' })], credentialTestEnv)
+  assert.equal(stopped.status, 1)
+  const command = recoveryCommand(stopped)
+  assert.equal(command, 'node caw.mjs round 002_second.md')
+  const resumed = run(f, command, [recoveryDelivery('src/second.txt'), recoveryApproval], credentialTestEnv)
+  assert.equal(resumed.status, 0, resumed.stdout + resumed.stderr)
+  assert.doesNotMatch(resumed.stdout, /· full gate:/)
+  const final = run(f, ['build'], [recoveryDelivery('src/third.txt'), recoveryApproval], credentialTestEnv)
+  assert.equal(final.status, 1)
+  assert.match(final.stderr, /full gate is RED/)
+  assert.ok(final.stderr.includes(`git bisect start HEAD ${start}`))
+})
+
+test('credential recovery preserves --no-full when restarting a clean build or reviewing its final task', () => {
+  for (const dirty of [false, true]) {
+    const f = fixture({ git: true, gateFull: 'exit 1' })
+    queueRecoveryTask(f, '001_task.md')
+    const stopped = run(f, ['build', '--no-full'], dirty
+      ? [recoveryDelivery(), credentialFailure('reviewer')]
+      : [credentialFailure('executor')], credentialTestEnv)
+    assert.equal(stopped.status, 1)
+    const command = recoveryCommand(stopped)
+    assert.equal(command, dirty ? 'node caw.mjs review 001_task.md' : 'node caw.mjs build --no-full')
+    const resumed = run(f, command, dirty ? [recoveryApproval] : [recoveryDelivery(), recoveryApproval],
+      credentialTestEnv)
+    assert.equal(resumed.status, 0, resumed.stdout + resumed.stderr)
+    assert.doesNotMatch(resumed.stdout, /· full gate:/)
+  }
+})
+
+test('credential recovery from a clean explicit round keeps the second queued task in view', () => {
+  const f = fixture({ git: true })
+  queueRecoveryTask(f, '001_first.md')
+  queueRecoveryTask(f, '002_second.md')
+  writeFileSync(join(f.root, 'partial.txt'), 'partial\n')
+  const stopped = run(f, ['round', '002_second.md'], [{ ...credentialFailure('executor'),
+    removeFiles: ['partial.txt'] }], credentialTestEnv)
+  assert.equal(stopped.status, 1)
+  assert.match(stopped.stderr, /restore the delivery for 002_second\.md/)
+  assert.doesNotMatch(stopped.stderr, /node caw\.mjs build/)
+  assert.deepEqual(calls(f).map(({ cawSpec }) => cawSpec), ['002_second.md'])
+  assert.equal(existsSync(join(f.root, '.caw-tasks', '001_first.md')), true)
+})
+
+test('autopilot reports the final full gate failure after credential recovery', () => {
+  const f = fixture({ git: true, gateFull: 'exit 1' })
+  configureProfileFields(f, { autopilot_reauth_cmd: 'exit 0' })
+  execFileSync('git', ['commit', '-qam', 'configure reauthentication'], { cwd: f.root })
+  queueRecoveryTask(f, '001_task.md')
+  const result = run(f, ['autopilot'], [recoveryDelivery(), credentialFailure('reviewer'), recoveryApproval],
+    credentialTestEnv)
+  assert.equal(result.status, 1)
+  assert.match(result.stdout, /autopilot stopped: the full gate is red/)
+  assert.match(result.stderr, /full gate is RED/)
+  assert.doesNotMatch(result.stdout, /autopilot finished/)
 })
 
 // Measured on one iOS install: a challenger reviewer died with the CLI's own sentence, the engine
