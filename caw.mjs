@@ -8242,9 +8242,10 @@ function mergePlanRevision(prior, revision) {
 function writeSpecs(tasks, coverage, f) {
   mkdirSync(QUEUE_DIR, { recursive: true })
   const ledger = planningLedger({ tasks, coverage })
-  tasks.forEach((t, i) => {
+  const written = tasks.map((t, i) => {
     const id = String(i + 1).padStart(3, '0')
-    const path = join(QUEUE_DIR, `${id}_${t.slug}.md`)
+    const name = `${id}_${t.slug}.md`
+    const path = join(QUEUE_DIR, name)
     const covers = (coverage || []).filter((c) => c.task === t.slug).map((c) => c.case)
     const links = ledger.relations.filter((relation) => relation.task === t.slug)
     const gateChecks = t.gate_checks || []
@@ -8285,9 +8286,11 @@ function writeSpecs(tasks, coverage, f) {
       '## Done when', ...t.done_when.map((x) => `- ${x}`), '',
     ].join('\n'))
     say(`  ${path}`)
+    return name
   })
   say(`\n${tasks.length} task(s) written.`)
   recordPlanObject(tasks, coverage)
+  return written
 }
 
 // ---------------------------------------------------------------- build
@@ -8717,6 +8720,9 @@ function readPendingBuildGate(f, branch, specs = specFiles(), signedTask = null)
     die('full gate configuration changed since the build started; restore it to finish the build')
   }
   const remaining = new Set(value.remaining)
+  if (!specs.length && remaining.size) {
+    die('the interrupted build still lists unfinished tasks. Restore the queued specs before resuming.')
+  }
   const outside = specs.filter((spec) => !remaining.has(spec))
   if (outside.length) {
     // A separately signed task can be accepted while the original queue still has tasks. Its
@@ -11797,17 +11803,15 @@ function commit(file, spec, ex, f, round, gateRedAttempts, how = null, noted = [
 // about in a field of its own, rather than in prose. That is a schema change, and it is next.
 const FIX_ROUNDS = 4
 
-function clearSpecs() {
-  for (const s of specFiles()) unlinkSync(join(QUEUE_DIR, s))
-}
-
 function reviewSpecs(description, noFix) {
   setProviderBudgetPhase('planning')
   const { f, text: profileText } = profile()
+  const currentBranch = () => git('rev-parse', '--abbrev-ref', 'HEAD').trim()
+  let recovery = null
   if (existsSync(PENDING_BUILD_GATE)) {
     const specs = specFiles()
     if (!specs.length) die(PENDING_GATE_RETRY)
-    readPendingBuildGate(f, git('rev-parse', '--abbrev-ref', 'HEAD').trim(), specs)
+    recovery = readPendingBuildGate(f, currentBranch(), specs)
   }
   const planning = applyPlanningPolicy(description, profileText)
   let text = planning.text
@@ -11847,8 +11851,41 @@ function reviewSpecs(description, noFix) {
     syncPlanRisk(null)
   }
 
+  const checkRevisionQueue = (specs) => {
+    if (!recovery && !existsSync(PENDING_BUILD_GATE)) return
+    const current = specFiles()
+    const pending = readPendingBuildGate(profile(false).f, currentBranch(), current)
+    if (stableJson(pending) !== stableJson(recovery) || stableJson(current) !== stableJson(specs)) {
+      die('the interrupted build queue changed during review-specs; review the current queue again')
+    }
+  }
+  const reviseSpecs = (specs, problems, round) => {
+    const out = proposeSpecRevision(description, f, text, specs, problems, planningIndexBlock)
+    checkRevisionQueue(specs)
+    if (recovery) {
+      // The new filenames belong to this build as soon as the engine writes them. Keep them
+      // unapproved until the plan reviewer accepts the revision, even if its call stops.
+      const before = existsSync(PLAN) ? readFileSync(PLAN, 'utf8')
+        : ticketReviewRecord(description, specs, population, populationPolicy.risk, false)
+      const approval = /^approved:[^\r\n]*$/m
+      let pending = before.replace(approval, 'approved: false')
+      if (!approval.test(before)) {
+        pending = /^---\r?\n/.test(before) ? before.replace(/^---\r?\n/, '$&approved: false\n')
+          : `---\napproved: false\n---\n\n${before}`
+      }
+      writeFileSync(PLAN, pending)
+    }
+    for (const spec of specs) unlinkSync(join(QUEUE_DIR, spec))
+    const written = writeSpecs(out.tasks, out.coverage, f)
+    if (recovery) {
+      recovery = { ...recovery, remaining: written.sort() }
+      savePendingBuildGate(recovery)
+    }
+    if (out.resplit?.length) say(`  re-split (round ${round}):\n    - ${out.resplit.join('\n    - ')}`)
+  }
+
   // Round 1 carries what the last plan or review left in PLAN.md; each later round carries what
-  // the round before it raised, because fixSpecs has just edited the specs to close exactly those.
+  // the round before it raised, because the architect revised the specs to close those holes.
   let holes = unclosedHoles(existsSync(PLAN) ? readFileSync(PLAN, 'utf8') : '')
   if (holes.length) say(`  carrying ${holes.length} earlier hole(s) from ${PLAN} into this review`)
   // Measured on a second install: `plan` stopped with two holes and left the specs as it wrote
@@ -11862,12 +11899,13 @@ function reviewSpecs(description, noFix) {
   if (!noFix && holes.length && !holes.some(({ hole }) => hole === HUMAN_PLANNING_REVIEW_HOLE) &&
       readPlanObject(specFiles())) {
     say(`  specs are as the last plan wrote them; the architect closes the carried hole(s) first`)
-    fixSpecs(description, f, text, specFiles(), holes.map(({ hole }) => hole), 1, planningIndexBlock)
+    reviseSpecs(specFiles(), holes.map(({ hole }) => hole), 1)
     firstFix = 1
   }
   for (let round = 1; round <= FIX_ROUNDS - firstFix; round++) {
     const verdict = judgeSpecs(description, f, text, population, holes, planningIndexBlock)
     if (!verdict.problems.length) {
+      checkRevisionQueue(verdict.specs)
       return approveSpecs(verdict.specs, description, population, populationPolicy.risk)
     }
 
@@ -11879,17 +11917,12 @@ function reviewSpecs(description, noFix) {
         `${FIX_ROUNDS} rounds is this command's cap — run it again to continue, or close these by hand`)
     }
 
-    fixSpecs(description, f, text, verdict.specs, verdict.problems, round + firstFix,
-      planningIndexBlock)
+    reviseSpecs(verdict.specs, verdict.problems, round + firstFix)
     holes = verdict.problems.map((hole, index) => ({ id: `h${index + 1}`, hole }))
   }
 }
 
-// Rewrite the queue from the architect's revision. The specs are deleted first because a
-// re-split renames files: closing a hole by moving a case into a new task leaves the old
-// `007_role-clone.md` on disk beside the new `007_clone-and-guards.md`, and both are in the
-// build glob.
-function fixSpecs(description, f, text, specs, problems, round, planningIndexBlock = '') {
+function proposeSpecRevision(description, f, text, specs, problems, planningIndexBlock) {
   const bodies = specs
     .map((s) => `### .caw-tasks/${s}\n\n${readFileSync(join(QUEUE_DIR, s), 'utf8')}`)
     .join('\n\n')
@@ -11944,9 +11977,7 @@ function fixSpecs(description, f, text, specs, problems, round, planningIndexBlo
       ` the rest are kept as they were`)
   }
 
-  clearSpecs()
-  writeSpecs(out.tasks, out.coverage, f)
-  if (out.resplit?.length) say(`  re-split (round ${round}):\n    - ${out.resplit.join('\n    - ')}`)
+  return out
 }
 
 function stopWithHoles(problems, specs, why) {
@@ -12170,11 +12201,11 @@ function judgeSpecs(description, f, text, population, holes = [], planningIndexB
 // Approving the specs is exactly what the flag was waiting for, so this is where it flips.
 // No `--force` on `build` does this job: a flag that bypasses a gate is the one that gets
 // typed reflexively, whereas the cheap path here is also the correct one.
-function ticketReviewRecord(description, specs, population, risk) {
+function ticketReviewRecord(description, specs, population, risk, approved = true) {
   const record = populationPlanRecord(population)
-  return withApprovedDigests([
+  const text = [
     '---',
-    'approved: true',
+    `approved: ${approved}`,
     `population_state: ${record.state}`,
     `population_returned: ${record.returned}`,
     `population_repaired: ${record.repaired}`,
@@ -12185,15 +12216,17 @@ function ticketReviewRecord(description, specs, population, risk) {
     ...(risk ? Object.entries(riskPlanFields(risk)).map(([name, value]) => `${name}: ${value}`) : []),
     '---', '',
     '# Reviewed ticket queue', '',
-    'Written by `caw.mjs` after `review-specs` approved a queue supplied without a generated',
-    'plan. It records the request and exact spec digests that were judged; it does not claim',
-    'that CAW generated the tickets.', '',
+    'Written by `caw.mjs` for a queue supplied without a generated plan. Approval records the',
+    'request and exact spec digests judged by `review-specs`.', '',
     '## Request', '', description, '',
     ...(risk ? [
       '## Project risk attestation', '',
       '```json', JSON.stringify(risk, null, 2), '```', '',
     ] : []),
-  ].join('\n'), specs)
+  ].join('\n')
+  return approved ? withApprovedDigests(text, specs)
+    : `${text}\n## Unclosed — this revision is awaiting plan review\n\n` +
+      'The revised specs still need a plan review.\n'
 }
 
 function approveSpecs(specs, description, population, risk) {

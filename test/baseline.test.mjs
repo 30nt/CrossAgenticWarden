@@ -7288,6 +7288,78 @@ test('credential recovery uses a positional argument for a spec starting with --
   assert.equal(existsSync(join(f.root, '.caw-tasks', '--legacy.md')), false)
 })
 
+for (const interrupted of [false, true]) {
+  test(`credential recovery carries the full gate through a ${interrupted ? 'stopped' : 'completed'} queue revision`, () => {
+    const f = fixture({ git: true, gateFull: 'exit 1' })
+    const description = 'Create the fixture output'
+    const initial = plan()
+    const revised = {
+      ...initial,
+      tasks: [{ ...initial.tasks[0], slug: 'revised-task', title: 'Revised task' }],
+      coverage: [{ ...initial.coverage[0], task: 'revised-task' }],
+    }
+    const populationReply = { role: 'enumerator', envelope: envelope(population([
+      { case: 'fixture output', source: requestSource(description) },
+    ])) }
+    const planReply = (value) => ({ role: 'plan-reviewer', envelope: envelope(value) })
+    const oldTask = '001_baseline-task.md'
+    const newTask = '001_revised-task.md'
+    const planPath = join(f.root, '.caw-tasks', 'PLAN.md')
+    const pendingPath = join(f.root, '.caw-tasks', '.pending-build-gate.json')
+    // Cover a generated queue with a partial revision, and a handwritten queue whose first
+    // approval must be created by review-specs after the revision.
+    if (interrupted) queueRecoveryTask(f, oldTask)
+    else {
+      const planned = run(f, ['plan', description], [populationReply,
+        { envelope: envelope(initial) }, planReply(planReview(initial))], credentialTestEnv)
+      assert.equal(planned.status, 0, planned.stderr || planned.stdout)
+    }
+    const stopped = run(f, ['build'], [credentialFailure('executor')], credentialTestEnv)
+    assert.match(stopped.stderr, /executor could not authenticate/)
+    const original = JSON.parse(readFileSync(pendingPath, 'utf8'))
+    assert.deepEqual(original.remaining, [oldTask])
+
+    const result = run(f, ['review-specs', description], [populationReply, planReply({
+      ...planReview(initial), ...(interrupted ? { relations: [] } : {}),
+      unverifiable: ['The fixture task needs a revised contract.'],
+    }), { role: 'architect', envelope: envelope(interrupted ? revised : {
+      ...revised, order: ['revised-task'],
+    }) }, interrupted ? credentialFailure('plan-reviewer') : planReply({
+      ...planReview(revised), carried: [{ id: 'h1', state: 'closed', evidence: 'reviewed the revised spec' }],
+    })], credentialTestEnv)
+    assert.equal(result.status, interrupted ? 1 : 0, result.stderr || result.stdout)
+    assert.deepEqual(JSON.parse(readFileSync(pendingPath, 'utf8')), { ...original, remaining: [newTask] })
+    assert.equal(existsSync(join(f.root, '.caw-tasks', oldTask)), false)
+    assert.equal(existsSync(join(f.root, '.caw-tasks', newTask)), true)
+
+    if (interrupted) {
+      assert.match(result.stderr, /plan-reviewer could not authenticate/)
+      assert.match(readFileSync(planPath, 'utf8'), /^approved: false$/m)
+      writeFileSync(f.calls, '')
+      const rejected = run(f, ['build'], [], credentialTestEnv)
+      assert.equal(rejected.status, 1)
+      assert.match(rejected.stderr, /this plan was never approved/)
+      assert.deepEqual(calls(f), [])
+      const reviewed = run(f, ['review-specs', description], [populationReply,
+        planReply(planReview(revised))], credentialTestEnv)
+      assert.equal(reviewed.status, 0, reviewed.stderr || reviewed.stdout)
+    }
+    assert.match(readFileSync(planPath, 'utf8'), /^approved: true$/m)
+    const criteria = ['must-cover-1', 'change-1', 'done-when-1'].map((id) => ({
+      id, state: 'met', evidence: 'checked the fixture delivery',
+    }))
+    writeFileSync(f.calls, '')
+    const completed = run(f, ['build'], [recoveryDelivery(), {
+      role: 'reviewer', envelope: envelope(verdict({ criteria })),
+    }], credentialTestEnv)
+    assert.equal(completed.status, 1)
+    assert.match(completed.stderr, /full gate is RED/)
+    assert.ok(completed.stderr.includes(`git bisect start HEAD ${original.head}`))
+    assert.equal(calls(f).find(({ role }) => role === 'executor')?.cawSpec, newTask)
+    assert.deepEqual(JSON.parse(readFileSync(pendingPath, 'utf8')).remaining, [])
+  })
+}
+
 // Measured on one iOS install: a challenger reviewer died with the CLI's own sentence, the engine
 // said `reviewer exited 1` and wrote no stop record, and autopilot could name neither the role nor
 // the task. Nothing about the tree was wrong; only the account was.
