@@ -2062,20 +2062,22 @@ function closeSchema(schema) {
   return out
 }
 
+const REPOSITORY_SOURCE_SCHEMA = {
+  type: 'object',
+  description: 'a canonical current-tree file plus an exact excerpt occurrence',
+  properties: {
+    kind: { type: 'string', enum: ['repository'] },
+    path: { type: 'string' },
+    occurrence: { type: 'number' },
+    excerpt: { type: 'string' },
+  },
+  required: ['kind', 'path', 'occurrence', 'excerpt'],
+}
+
 const POPULATION_SOURCE_SCHEMA = {
   description: 'an engine-resolvable address. No bare symbols or free-form sources.',
   anyOf: [
-    {
-      type: 'object',
-      description: 'a canonical current-tree file plus an exact excerpt occurrence',
-      properties: {
-        kind: { type: 'string', enum: ['repository'] },
-        path: { type: 'string' },
-        occurrence: { type: 'number' },
-        excerpt: { type: 'string' },
-      },
-      required: ['kind', 'path', 'occurrence', 'excerpt'],
-    },
+    REPOSITORY_SOURCE_SCHEMA,
     {
       type: 'object',
       description: 'an exact excerpt and one-based occurrence in the human request',
@@ -2310,7 +2312,7 @@ const SCHEMA = closeSchema({
             issue: { type: 'string' },
             request_source: POPULATION_SOURCE_SCHEMA,
             authority_sources: {
-              type: 'array', minItems: 1, items: POPULATION_SOURCE_SCHEMA,
+              type: 'array', minItems: 1, items: REPOSITORY_SOURCE_SCHEMA,
               description: 'exact profile or canonical-document excerpts that conflict with, ' +
                 'or fail to settle, the request premise',
             },
