@@ -29,6 +29,19 @@ test('enumerator output requires sourced request issues', () => {
   assert.equal(issue.properties.authority_sources.minItems, 1)
 })
 
+test('request authority schema only offers repository sources', () => {
+  const authority = SCHEMA.population.properties.request_issues.items
+    .properties.authority_sources.items
+  assert.equal(authority.type, 'object')
+  assert.deepEqual(authority.properties.kind.enum, ['repository'])
+  assert.deepEqual(authority.required, ['kind', 'path', 'occurrence', 'excerpt'])
+  assert.equal(authority.anyOf, undefined)
+
+  const caseSourceKinds = SCHEMA.population.properties.cases.items.properties.source.anyOf
+    .map((source) => source.properties.kind.enum[0])
+  assert.deepEqual(caseSourceKinds, ['repository', 'request', 'index'])
+})
+
 test('request authority is limited to the profile and its canonical docs', () => {
   const paths = canonicalAuthorityPaths(`## Domain
 Text
