@@ -3664,6 +3664,10 @@ function readRoundState(file) {
       s.gate_fact = null
       s.state_version = 6
     }
+    if ((s.state_version || 0) < 7) {
+      s.executor_mutation_fact = null
+      s.state_version = 7
+    }
     return s
   } catch (error) {
     die(`${p} cannot be recovered: ${(error?.message || error).toString().split('\n')[0]}`)
@@ -10002,6 +10006,49 @@ function recordExecutorMutations(file, round, measurement) {
   } catch { /* the measurement still reaches the executor and the reviewer */ }
 }
 
+// A surviving executor mutation is useful only for the task, executor attempt, and exact
+// delivery it measured. Keep the row data the next role needs, not the gate output or patch.
+// This fits the bounded task round state and prevents a later tree from inheriting stale evidence.
+function persistedExecutorMutationFact(fact, task, round) {
+  if (fact?.task !== task || fact.round !== round ||
+      !/^[0-9a-f]{64}$/.test(fact.delivery_digest || '') || !Array.isArray(fact.results) ||
+      !Number.isSafeInteger(fact.mutation_retries) || fact.mutation_retries < 0 ||
+      fact.mutation_retries > MAX_MUTATION_RETRIES) {
+    return null
+  }
+  const text = (value, max = 1024) => typeof value === 'string' ? value.slice(0, max) : ''
+  const results = fact.results.slice(0, 64).map((row) => ({
+    id: text(row?.id, 64),
+    source: row?.source === 'reviewer' ? 'reviewer' : 'executor',
+    path: text(row?.path, 1024),
+    breaks: text(row?.breaks),
+    state: ['caught', 'survived', 'unavailable'].includes(row?.state) ? row.state : 'unavailable',
+    ...(typeof row?.reason === 'string' ? { reason: text(row.reason) } : {}),
+    gate_status: Number.isSafeInteger(row?.gate_status) ? row.gate_status : null,
+  }))
+  if (!results.some((row) => row.state === 'survived')) return null
+  return {
+    task, round, delivery_digest: fact.delivery_digest,
+    mutation_retries: fact.mutation_retries,
+    results,
+  }
+}
+
+function resumedExecutorMutationFact(fact, task, round, digest) {
+  const persisted = persistedExecutorMutationFact(fact, task, round)
+  return persisted?.delivery_digest === digest ? persisted : null
+}
+
+function previouslySavedExecutorMutationFact(file, round, digest) {
+  const path = roundStatePath(file)
+  try {
+    const stat = lstatSync(path)
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > ROUND_STATE_MAX) return null
+    const state = JSON.parse(readFileSync(path, 'utf8'))
+    return resumedExecutorMutationFact(state.executor_mutation_fact, file, round + 1, digest)
+  } catch { return null }
+}
+
 // Flatten a verdict's blocking slots into the history. `state` is the only mutable field on an
 // item, and it moves only when a reviewer says so — the script never infers a closure.
 function ingest(history, rv, round, weakEvents = [], originRuntime = null) {
@@ -10297,9 +10344,11 @@ function runTask(file, f, profileText, opts = {}) {
   let ex = resume?.ex || null
   let gateFact = resume?.gate_fact || null // last confirmed red, handed to the next executor
   let weakVerification = resume?.weak_verification || null
-  let mutationFact = null // the engine's measurement of the last executor's own mutations
+  let mutationFact = resumedExecutorMutationFact(resume?.executor_mutation_fact, file,
+    startRound + 1, deliveryDigest()) // exact-digest evidence from an interrupted executor retry
   let measureMutations = false // set by an executor delivery that named mutations
-  let mutationRetries = 0 // executor retries bought by a surviving mutation this review round
+  let mutationRetries = mutationFact?.mutation_retries || 0
+  // Executor retries bought by a surviving mutation this review round; carried only with its fact.
   let unchangedReturns = 0 // executor returns of the tree the last reviewer rejected, this round
   let unchangedFact = null // the open ids such a return could not close, for the next executor
   // The reviewer's non-blocking sightings, kept per task so the commit can carry them. The
@@ -10349,6 +10398,10 @@ function runTask(file, f, profileText, opts = {}) {
   // What HEAD was before the executor ran. Only used to tell two silences apart below.
   let headBeforeExecutor = null
   for (;;) {
+    if (mutationFact?.delivery_digest !== deliveryDigest()) {
+      mutationFact = null
+      mutationRetries = 0
+    }
     if (skipExecutor) {
       skipExecutor = false
     } else {
@@ -10368,7 +10421,7 @@ function runTask(file, f, profileText, opts = {}) {
       // unknown" under different-model, so judging that tree cost a fresh executor round.
       runtimeHistory.push({ round: round + 1, role: 'executor', ...launchedRuntime('executor') })
       saveRound(file, spec, ex, history, round, how, noted, taskAccounting(), runtimeHistory,
-        weakVerification, gateFact)
+        weakVerification, gateFact, mutationFact)
       ex = canonicalRepairCall('executor', [
         dossier.text,
         '\n\nImplement the task contract. Treat executor claims in the dossier only as prior hints.',
@@ -10427,7 +10480,6 @@ function runTask(file, f, profileText, opts = {}) {
       ].join(''), SCHEMA.delivery, f, file, {
         dossier: dossier.meta, round: round + 1, executorBudget, gateProbe: true,
       }, null)
-      mutationFact = null
       unchangedFact = null
       measureMutations = (ex.mutations || []).length > 0 ||
         replayableReviewFindings(history).length > 0
@@ -10647,10 +10699,19 @@ function runTask(file, f, profileText, opts = {}) {
         replayableReviewFindings(history)) }
       catch (error) { die(`${file} — executor mutations: ${error?.message || error}`) }
       recordExecutorMutations(file, round + 1, mutationFact)
-      for (const row of mutationFact.results) say(`    ${renderMutationRow(row)}`)
       const survived = mutationFact.results.filter((row) => row.state === 'survived')
-      if (survived.length && mutationRetries < MAX_MUTATION_RETRIES) {
-        mutationRetries += 1
+      const retryMutation = survived.length > 0 && mutationRetries < MAX_MUTATION_RETRIES
+      if (retryMutation) mutationRetries += 1
+      if (survived.length) {
+        mutationFact = { ...mutationFact, task: file, round: round + 1,
+          mutation_retries: mutationRetries }
+        // Persist before returning to the loop or launching the retry. A provider failure can
+        // end this process before any review round exists to carry the measurement.
+        saveRound(file, spec, ex, history, round, how, noted, taskAccounting(), runtimeHistory,
+          weakVerification, gateFact, mutationFact)
+      }
+      for (const row of mutationFact.results) say(`    ${renderMutationRow(row)}`)
+      if (retryMutation) {
         say(`  ${survived.length} mutation(s) survived the gate — back to the executor` +
           ` before review (mutation retry ${mutationRetries}/${MAX_MUTATION_RETRIES})`)
         continue
@@ -10677,8 +10738,12 @@ function runTask(file, f, profileText, opts = {}) {
         reviewPolicy.output.instructions.map((item) => `- ${item}`).join('\n')
       : ''
     if (f.task_independence === 'human-review') {
+      if (mutationFact?.delivery_digest !== deliveryDigest()) {
+        mutationFact = null
+        mutationRetries = 0
+      }
       saveRound(file, spec, ex, history, round, how, noted, taskAccounting(), runtimeHistory,
-        weakVerification, gateFact)
+        weakVerification, gateFact, mutationFact)
       die(`${file} — automated task review is disabled by task_independence: human-review.\n` +
         `  The green-gate delivery is preserved. Prepare its signed review with:\n` +
         `    node caw.mjs human-review prepare task ${file} <identity>`)
@@ -11045,9 +11110,12 @@ function runTask(file, f, profileText, opts = {}) {
 // executor still leaves its work in the tree: without this, a later `review` that approves would
 // commit that work under the previous round's summary.
 function saveRound(file, spec, ex, history, round, how, noted, taskAccounting, runtimeHistory = [],
-  weakVerification = null, gateFact = null) {
+  weakVerification = null, gateFact = null, executorMutationFact = undefined) {
+  const pendingMutationFact = executorMutationFact === undefined
+    ? previouslySavedExecutorMutationFact(file, round, deliveryDigest())
+    : executorMutationFact
   writeRoundState(file, {
-    state_version: 6,
+    state_version: 7,
     spec_digest: specDigest(spec),
     round,
     history,
@@ -11060,6 +11128,7 @@ function saveRound(file, spec, ex, history, round, how, noted, taskAccounting, r
     project_policies: projectPolicySnapshot(),
     weak_verification: weakVerification,
     gate_fact: gateFact,
+    executor_mutation_fact: persistedExecutorMutationFact(pendingMutationFact, file, round + 1),
     // Kept so that a `review` which approves has a delivery to commit. A hand-finished task has
     // no executor of its own, and a commit with an empty summary line is one nobody can read
     // back later.

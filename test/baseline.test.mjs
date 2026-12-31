@@ -4068,7 +4068,7 @@ title: Baseline task
   assert.equal(existsSync(state), true)
   const saved = JSON.parse(readFileSync(state, 'utf8'))
   assert.equal(saved.history[0].id, 'r1.1')
-  assert.equal(saved.state_version, 6)
+  assert.equal(saved.state_version, 7)
   assert.match(saved.runtime_digest, /^[0-9a-f]{64}$/)
   assert.equal(saved.runtime_history.some((entry) => entry.role === 'reviewer'), true)
   assert.equal(saved.history[0].origin_runtime.provider, 'test-claude')
@@ -4211,7 +4211,7 @@ test('version-4 task state migrates finding provenance without dropping legacy f
   assert.equal(result.status, 1)
   const saved = JSON.parse(readFileSync(
     join(f.root, '.caw-tasks', `.round-${spec}.json`), 'utf8'))
-  assert.equal(saved.state_version, 6)
+  assert.equal(saved.state_version, 7)
   assert.equal(saved.history.length, 1)
   for (const field of ['id', 'slot', 'round', 'where', 'fix', 'evidence', 'state']) {
     assert.equal(saved.history[0][field], legacy[field])
@@ -6154,6 +6154,34 @@ const executorMutations = [
     find: 'label=x', replace: 'label=y', breaks: 'the label' },
 ]
 
+function interruptedMutationFixture() {
+  const f = fixture({ git: true, gateFast: mutationGate, taskIndependence: 'human-review' })
+  const adapterPath = join(f.root, '.caw', 'adapters', 'test-claude', 'adapter.mjs')
+  const adapterSource = readFileSync(adapterPath, 'utf8')
+  const hostBoundReviewer = "state: 'isolated-review-surface', by: 'isolated-surface',\n" +
+    "      probe: { cliVersion: input.cliVersion, id: 'fixture-review-boundary-v2' },"
+  assert.ok(adapterSource.includes(hostBoundReviewer))
+  // The fake review agent runs on the engine's isolated review copy. Declaring that test-only
+  // boundary as native keeps this recovery regression runnable on hosts without Claude's sandbox.
+  writeFileSync(adapterPath, adapterSource.replace(hostBoundReviewer,
+    "state: 'isolated-review-surface', by: 'native-policy', probe: null,"))
+  execFileSync('git', ['add', '.caw/adapters/test-claude/adapter.mjs'], { cwd: f.root })
+  execFileSync('git', ['commit', '-q', '-m', 'configure fixture reviewer boundary'], { cwd: f.root })
+  const gateLog = join(f.parent, 'gate-calls.log')
+  const spec = '001_task.md'
+  mkdirSync(join(f.root, '.caw-tasks'), { recursive: true })
+  writeFileSync(join(f.root, '.caw-tasks', spec),
+    '---\ntitle: Task\n---\n\n## Must cover\n- The value and the label are kept.\n')
+  const interrupted = run(f, ['build'], [
+    { writeFiles: { 'src/output.txt': 'value=42\nlabel=x\n' },
+      envelope: envelope(delivery('first', [], executorMutations)) },
+    { status: 1, stderr: '401 Unauthorized: token expired',
+      envelope: { result: 'authentication refused', terminal_reason: 'authentication' } },
+  ], { CAW_GATE_LOG: gateLog })
+  return { f, gateLog, spec, interrupted,
+    statePath: join(f.root, '.caw-tasks', `.round-${spec}.json`) }
+}
+
 test('a surviving executor mutation goes back to the executor before any reviewer is paid',
   { skip: claudeOuterProfileSkip() }, () => {
   const f = fixture({ git: true, gateFast: mutationGate })
@@ -6197,6 +6225,57 @@ test('a surviving executor mutation goes back to the executor before any reviewe
   const runName = readdirSync(join(f.root, '.caw-logs')).find((name) => name.startsWith('run-'))
   const manifest = JSON.parse(readFileSync(join(f.root, '.caw-logs', runName, 'manifest.json'), 'utf8'))
   assert.equal(manifest.diagnostics.filter((row) => row.kind === 'mutation-measurement').length, 2)
+})
+
+test('a surviving executor mutation is retained when its retry fails and reaches the resumed executor',
+  () => {
+  const { f, gateLog, spec, interrupted, statePath } = interruptedMutationFixture()
+  assert.equal(interrupted.status, 1)
+  assert.match(interrupted.stderr, /401 Unauthorized: token expired/)
+  const saved = JSON.parse(readFileSync(statePath, 'utf8'))
+  assert.equal(saved.state_version, 7)
+  assert.equal(saved.round, 0)
+  assert.equal(saved.executor_mutation_fact.task, spec)
+  assert.equal(saved.executor_mutation_fact.round, 1)
+  assert.equal(saved.executor_mutation_fact.mutation_retries, 1)
+  assert.match(saved.executor_mutation_fact.delivery_digest, /^[0-9a-f]{64}$/)
+  assert.deepEqual(saved.executor_mutation_fact.results.filter((row) => row.state === 'survived')
+    .map((row) => row.id), ['m-label'])
+
+  const resumed = run(f, ['round', spec], [
+    { writeFiles: { 'src/check-label': 'checked\n' },
+      envelope: envelope(delivery('label checked')) },
+  ], { CAW_GATE_LOG: gateLog })
+
+  assert.equal(resumed.status, 1, `${resumed.stdout}\n${resumed.stderr}`)
+  assert.match(resumed.stderr, /automated task review is disabled by task_independence: human-review/)
+  const executorCalls = calls(f).filter((call) => call.role === 'executor')
+  assert.equal(executorCalls.length, 3)
+  assert.match(executorCalls[2].input, /m-label \(src\/output.txt\) — survived: the gate stayed green/)
+})
+
+test('resumed executor mutation evidence is discarded after its task, round, or digest changes',
+  () => {
+  for (const drift of ['task', 'round', 'digest']) {
+    const { f, gateLog, spec, interrupted, statePath } = interruptedMutationFixture()
+    assert.equal(interrupted.status, 1)
+    const saved = JSON.parse(readFileSync(statePath, 'utf8'))
+    if (drift === 'task') saved.executor_mutation_fact.task = '002_other_task.md'
+    if (drift === 'round') saved.executor_mutation_fact.round += 1
+    if (drift === 'digest') {
+      writeFileSync(join(f.root, 'src', 'output.txt'), 'value=42\nlabel=x\nchanged between runs\n')
+    }
+    writeFileSync(statePath, `${JSON.stringify(saved, null, 2)}\n`)
+
+    const resumed = run(f, ['round', spec], [
+      { writeFiles: { 'src/check-label': 'checked\n' },
+        envelope: envelope(delivery('label checked')) },
+    ], { CAW_GATE_LOG: gateLog })
+    assert.equal(resumed.status, 1, `${drift}: ${resumed.stdout}\n${resumed.stderr}`)
+    assert.match(resumed.stderr, /automated task review is disabled by task_independence: human-review/)
+    const executorCalls = calls(f).filter((call) => call.role === 'executor')
+    assert.doesNotMatch(executorCalls[2].input, /m-label \(src\/output.txt\) — survived/, drift)
+  }
 })
 
 test('mutation_proof none runs no named mutation and turns a reviewer weak into a note',
@@ -6697,7 +6776,7 @@ test('confirmed red receipt is persisted before an executor retry starts', () =>
 
   assert.equal(result.status, 1)
   const state = JSON.parse(readFileSync(join(f.root, '.caw-tasks', `.round-${spec}.json`), 'utf8'))
-  assert.equal(state.state_version, 6)
+  assert.equal(state.state_version, 7)
   assert.equal(state.gate_fact.state, 'red')
   assert.match(state.gate_fact.receipt_id, /^[0-9a-f]{64}$/)
 })

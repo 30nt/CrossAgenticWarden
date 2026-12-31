@@ -131,6 +131,12 @@ weak finding then blocks the task on a test gap that does not exist. Within one 
 engine asks a weak gate once per exact delivery digest and patch: a green baseline and a caught
 or surviving mutation are reused, a red, timed-out or refused run is asked again.
 
+When an executor mutation survives, its compact result and retry count are also saved in that
+task's round state before the executor retry starts. A resumed executor or reviewer sees it only
+when the task, next executor attempt, and delivery digest still match; changing the delivery or
+moving to another round drops the old measurement. A reviewer receives the result only for the
+exact delivery it judges.
+
 ```bash
 while IFS= read -r id; do [ -n "$id" ] && printf '%s\n' "$id"; done \
   <<< "$CAW_GATE_REQUIRED_CHECKS"
