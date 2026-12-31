@@ -5736,7 +5736,6 @@ function agent(role, prompt, schema, f, spec, context = null) {
     // architect down with it. Nothing about the tree or the request is wrong when this fires.
     if (expired) {
       writeStopRecord('credentials-expired', { role, provider: binding.provider, task: spec || null })
-      if (spec && pendingBuildGate) savePendingBuildGate(pendingBuildGate)
       const [command, ...args] = process.argv.slice(2)
       const noFull = args.includes('--no-full')
       const resume = roleResumeArgv({ role, task: spec, command }, {
@@ -5750,7 +5749,7 @@ function agent(role, prompt, schema, f, spec, context = null) {
           ? `re-authenticate the ${binding.provider} CLI and restore the delivery for ` +
             `${quoteRecoveryArg(spec)} before retrying. The tree is clean, so round and review ` +
             `cannot resume this task yet. If there are no edits to restore, implement this task ` +
-            `by hand and run:\n    node caw.mjs review ${quoteRecoveryArg(spec)}\n`
+            `by hand and run:\n    node caw.mjs review ${quoteRecoveryArg(taskCommandArg(spec))}\n`
           : `re-authenticate the ${binding.provider} CLI and run the same command again.\n`
       const continueQueue = noFull && command === 'build' && resume && resume[0] !== 'build' &&
         specFiles().length > 1 ? '  For the remaining tasks, run: node caw.mjs build --no-full\n' : ''
@@ -7922,6 +7921,7 @@ function plan(description, { shipping = false } = {}) {
         `  Planning now would renumber from 001 and interleave two plans. Build them, or delete\n` +
         `  the ones you do not want, then plan again.`)
   }
+  if (existsSync(PENDING_BUILD_GATE)) die(PENDING_GATE_RETRY)
   clearRiskRecord()
 
   const planning = applyPlanningPolicy(description, profileText)
@@ -8680,36 +8680,73 @@ function runBatchGate(f) {
   return g
 }
 
-// A credential stop can hand the final task to round or review in another process. Keep the
-// build's outstanding full gate with the queue until it passes, including across later builds.
+// A build can hand tasks to round or review in another process. Record the full gate before any
+// delivery call, and keep it with the original queue until it passes.
 const PENDING_BUILD_GATE = join(QUEUE_DIR, '.pending-build-gate.json')
-let pendingBuildGate = null
+const PENDING_BUILD_GATE_MAX = 1024 * 1024
+const PENDING_GATE_RETRY = 'the previous queue still owes its full gate. Run node caw.mjs build to finish it first.'
 const fullGateDigest = (f) => createHash('sha256').update(f.gate_full || '').digest('hex')
+const isBuildHead = (head) => typeof head === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head)
 
 function savePendingBuildGate(value) {
+  const bytes = Buffer.from(`${JSON.stringify(value)}\n`)
+  if (bytes.length > PENDING_BUILD_GATE_MAX) die('pending full gate recovery state exceeds its size limit')
   const tmp = `${PENDING_BUILD_GATE}.tmp-${process.pid}`
-  writeFileSync(tmp, `${JSON.stringify(value)}\n`, { mode: 0o600, flag: 'wx' })
+  writeFileSync(tmp, bytes, { mode: 0o600, flag: 'wx' })
   renameSync(tmp, PENDING_BUILD_GATE)
 }
 
-function readPendingBuildGate(f, branch) {
+function readPendingBuildGate(f, branch, specs = specFiles(), signedTask = null) {
   if (!existsSync(PENDING_BUILD_GATE)) return null
   const stat = lstatSync(PENDING_BUILD_GATE)
-  if (!stat.isFile() || stat.size > 4096) die(`${PENDING_BUILD_GATE} is not a bounded regular file`)
+  if (!stat.isFile() || stat.size > PENDING_BUILD_GATE_MAX) {
+    die(`${PENDING_BUILD_GATE} is not a bounded regular file`)
+  }
   const value = JSON.parse(readFileSync(PENDING_BUILD_GATE, 'utf8'))
-  if (value?.version !== 1 || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.head) ||
-      typeof value.branch !== 'string' || !/^[a-f0-9]{64}$/.test(value.gateDigest)) {
+  if (value?.version !== 2 || !isBuildHead(value.head) || !isBuildHead(value.checkedHead) ||
+      typeof value.branch !== 'string' || !/^[a-f0-9]{64}$/.test(value.gateDigest) ||
+      !Array.isArray(value.remaining) || value.remaining.some((task) => typeof task !== 'string')) {
     die(`${PENDING_BUILD_GATE} has invalid recovery state`)
   }
-  const ancestry = spawnSync('git', ['merge-base', '--is-ancestor', value.head, 'HEAD'])
+  const ancestry = spawnSync('git', ['merge-base', '--is-ancestor', value.checkedHead, 'HEAD'])
   if (value.branch !== branch || ancestry.status !== 0) {
     die(`pending full gate belongs to the build on ${value.branch} starting at ${value.head}; ` +
       `resume on that branch and history`)
   }
   if (f.pipeline_mode === 'fast' || !f.gate_full || value.gateDigest !== fullGateDigest(f)) {
-    die('full gate configuration changed since the credential stop; restore it to finish the build')
+    die('full gate configuration changed since the build started; restore it to finish the build')
   }
-  return value
+  const remaining = new Set(value.remaining)
+  const outside = specs.filter((spec) => !remaining.has(spec))
+  if (outside.length) {
+    // A separately signed task can be accepted while the original queue still has tasks. Its
+    // own acceptance checks apply, and it cannot spend or clear the original queue's full gate.
+    if (outside.length === 1 && outside[0] === signedTask && specs.length > 1) return null
+    die('the queue contains tasks outside the interrupted build. Keep those specs aside while ' +
+      'finishing the previous build and its full gate.')
+  }
+  return { ...value, remaining: specs }
+}
+
+function finishPendingBuildGate(f, recovery, baseline = null) {
+  runFinalFullGate(f, baseline?.head || recovery.head, baseline)
+  unlinkSync(PENDING_BUILD_GATE)
+}
+
+function recordBuildTaskFinished(recovery, task) {
+  if (!recovery) return
+  recovery.remaining = recovery.remaining.filter((name) => name !== task)
+  recovery.checkedHead = git('rev-parse', 'HEAD').trim()
+  savePendingBuildGate(recovery)
+}
+
+function clearCompletedQueue() {
+  if (specFiles().length) return
+  if (existsSync(PLAN)) {
+    unlinkSync(PLAN)
+    say(`  cleared ${PLAN} — the queue it planned is empty`)
+  }
+  clearRiskRecord()
 }
 
 function requirePersistedFullGateBaseline(f, risk) {
@@ -8771,13 +8808,15 @@ function build(noFull) {
   const { f, text } = profile()
   noticeNotesLog()
   activePopulationCertification = { state: 'unknown', source: 'no-plan-artifact', digest: null }
+  const specs = specFiles()
+  if (!specs.length && !existsSync(PENDING_BUILD_GATE)) die('.caw-tasks/ is empty — nothing to build')
   let planText = null
   // The flag outlives the terminal that printed the holes, which is the whole point of it
   // being on disk. Flipped by `review-specs` when it comes back clean — the one thing in this
   // tool whose job is judging a spec against the request — or by hand, which is an explicit
   // act rather than a scrollback nobody read. `review-specs` creates the same durable approval
   // artifact for a hand-written queue, while naming that no plan was generated.
-  if (existsSync(PLAN)) {
+  if (specs.length && existsSync(PLAN)) {
     const plan = readFileSync(PLAN, 'utf8')
     planText = plan
     activePopulationCertification = readPlanPopulationRecord(plan)
@@ -8827,7 +8866,7 @@ function build(noFull) {
     const judged = approvedDigests(plan)
     if (judged) {
       const changed = [], unjudged = []
-      for (const s of specFiles()) {
+      for (const s of specs) {
         const d = specDigest(readFileSync(join(QUEUE_DIR, s), 'utf8'))
         if (!judged.has(s)) unjudged.push(s)
         else if (judged.get(s) !== d) changed.push(s)
@@ -8840,15 +8879,20 @@ function build(noFull) {
       }
     }
   }
-  const specs = specFiles()
-  if (!specs.length && !existsSync(PENDING_BUILD_GATE)) die('.caw-tasks/ is empty — nothing to build')
-
   const branch = requireTaskBranch(f)
   if (changedFiles().length) die('working tree is dirty — commit or stash first')
-  const recovery = readPendingBuildGate(f, branch)
+  let recovery = readPendingBuildGate(f, branch, specs)
   if (recovery && noFull) die('the interrupted build still owes its full gate; resume without --no-full')
+  if (!specs.length) {
+    if (!recovery) die('.caw-tasks/ is empty — nothing to build')
+    runBatchGate(f)
+    finishPendingBuildGate(f, recovery)
+    clearCompletedQueue()
+    say('\n· pending queue gates passed')
+    return
+  }
 
-  const startHead = recovery?.head || git('rev-parse', 'HEAD').trim()
+  const startHead = git('rev-parse', 'HEAD').trim()
   let risk = null
   try { risk = readRiskRecord() }
   catch (error) { die(error?.message || String(error)) }
@@ -8865,13 +8909,15 @@ function build(noFull) {
     die(`project risk class ${risk.class} requires gate_full before and after the build; ` +
       '--no-full is not allowed')
   }
-  const fullGateBaseline = recovery && risk?.require_full_gate_baseline
-    ? requirePersistedFullGateBaseline(f, risk)
-    : runRequiredFullGateBaseline(f, risk, startHead)
+  // A new executor run needs a baseline on this clean HEAD. The existing cache accepts an
+  // earlier result only when the repository and project inputs still match exactly.
+  const fullGateBaseline = runRequiredFullGateBaseline(f, risk, startHead)
   // Before the first executor, because the refusal it replaces is computed after one.
-  if (specs.length) runGateEvidenceContractPreflight(f, specs)
-  if (f.pipeline_mode !== 'fast' && !noFull && f.gate_full) {
-    pendingBuildGate = recovery || { version: 1, head: startHead, branch, gateDigest: fullGateDigest(f) }
+  runGateEvidenceContractPreflight(f, specs)
+  if (!recovery && f.pipeline_mode !== 'fast' && !noFull && f.gate_full) {
+    recovery = { version: 2, head: startHead, checkedHead: startHead, branch,
+      gateDigest: fullGateDigest(f), remaining: specs }
+    savePendingBuildGate(recovery)
   }
   // Any saved review history here is stale by construction and is dropped rather than resumed.
   // `build` refuses to start on a dirty tree and every task before this one committed, so the
@@ -8882,15 +8928,15 @@ function build(noFull) {
   for (const spec of specs) {
     clearRoundState(spec)
     runTask(spec, f, text)
+    recordBuildTaskFinished(recovery, spec)
   }
 
   if (f.pipeline_mode !== 'fast') runBatchGate(f)
 
   if (f.pipeline_mode === 'fast') {
     say('\n· fast mode ends after focused task gates and reviews')
-  } else if (!noFull && f.gate_full) {
-    runFinalFullGate(f, startHead, fullGateBaseline)
-    if (recovery) unlinkSync(PENDING_BUILD_GATE)
+  } else if (recovery) {
+    finishPendingBuildGate(f, recovery, fullGateBaseline)
   } else if (!f.gate_full) {
     say('\n· no gate_full configured — fast gate is the whole gate')
   } else {
@@ -8905,11 +8951,7 @@ function build(noFull) {
   // second session may plan afresh, or an executor may write one, which the queue guard
   // answers by setting `approved: false`. Unlinking regardless destroys that withdrawal and
   // the next build finds specs with no gate to fail. `done` has always checked; this did not.
-  if (existsSync(PLAN) && !specFiles().length) {
-    unlinkSync(PLAN)
-    say(`  cleared ${PLAN} — the queue it planned is empty`)
-  }
-  if (!specFiles().length) clearRiskRecord()
+  clearCompletedQueue()
   if (notes.length) {
     // Each of these is already in the commit message of the task that produced it. Reprinted
     // here because a note's value is usually to the PROJECT rather than to its own task — the
@@ -10259,17 +10301,18 @@ function sayRound(round, rounds, adj, added, open, notedCount, taskAccounting) {
 // The two commands that answer the question a stop asks, written with the redirection already
 // on them so that what a human copies is a run the log guard will allow rather than refuse.
 function sayWaysOn(file) {
+  const task = quoteRecoveryArg(taskCommandArg(file))
   say(`\n  Nothing is committed, the tree holds the last round's work, and ${join(QUEUE_DIR, file)}`)
   say(`  is still in the queue. The review history is saved, so both ways on carry the open items`)
   say(`  above instead of starting a fresh reading of the tree:\n`)
-  say(`    node caw.mjs round ${file} > .caw-logs/round-$(date +%H%M%S).log 2>&1`)
+  say(`    node caw.mjs round ${task} > .caw-logs/round-$(date +%H%M%S).log 2>&1`)
   say(`      ONE more round — the executor against those items, then the reviewer. It stops and`)
   say(`      asks again, so a third round is a third decision rather than a default.\n`)
   say(`    <close the open items by hand, leaving the work in the tree>`)
-  say(`    node caw.mjs review ${file} > .caw-logs/review-$(date +%H%M%S).log 2>&1`)
-  say(`      the reviewer judges what you did, and nothing else runs. On approve it commits, so`)
-  say(`      a hand-finished task carries a review like every other one.\n`)
+  say(`    node caw.mjs review ${task} > .caw-logs/review-$(date +%H%M%S).log 2>&1`)
+  say(`      the reviewer judges what you did.\n`)
   say(`  Either commits the task on approval. Run build again for the rest of the queue.`)
+  say(`  Finishing the last task also runs any queue gates still due.`)
 }
 
 function requireTaskReviewIndependence(f, author) {
@@ -11154,8 +11197,8 @@ function stop(file, spec, ex, history, round, how, noted, why,
 // stdout would be written into a file nobody is watching, and the run would hang at a question
 // the human cannot see. A stop that ends the process and a command that resumes it survive the
 // terminal being closed, which a keystroke does not.
-function prepareTaskReviewRisk(f, branch) {
-  const recovery = readPendingBuildGate(f, branch)
+function prepareTaskReviewRisk(f, branch, signedTask = null) {
+  const recovery = readPendingBuildGate(f, branch, specFiles(), signedTask)
   const planText = existsSync(PLAN) ? readFileSync(PLAN, 'utf8') : null
   activePopulationCertification = planText
     ? readPlanPopulationRecord(planText)
@@ -11182,22 +11225,16 @@ function prepareTaskReviewRisk(f, branch) {
   return { risk, fullGateBaseline, recovery }
 }
 
-function finishReviewedTask(f, risk, fullGateBaseline, recovery) {
+function finishReviewedTask(f, task, risk, fullGateBaseline, recovery) {
+  recordBuildTaskFinished(recovery, task)
   const queueFinished = !specFiles().length
   if (queueFinished && f.pipeline_mode !== 'fast') runBatchGate(f)
   if (queueFinished && recovery) {
-    runFinalFullGate(f, recovery.head, fullGateBaseline)
-    unlinkSync(PENDING_BUILD_GATE)
+    finishPendingBuildGate(f, recovery, fullGateBaseline)
   } else if (fullGateBaseline) {
     runFinalFullGate(f, fullGateBaseline.head, fullGateBaseline)
   }
-  if ((risk || recovery) && !specFiles().length) {
-    if (existsSync(PLAN)) {
-      unlinkSync(PLAN)
-      say(`  cleared ${PLAN} — the queue it planned is empty`)
-    }
-    clearRiskRecord()
-  }
+  if ((risk || recovery) && !existsSync(PENDING_BUILD_GATE)) clearCompletedQueue()
 }
 
 function resumeTask(cmd, arg) {
@@ -11246,7 +11283,7 @@ function resumeTask(cmd, arg) {
     // commit must not say otherwise.
     how: cmd === 'review' ? 'hand' : process.env.CAW_AUTOPILOT === '1' ? 'autopilot' : 'resumed',
   })
-  finishReviewedTask(f, risk, fullGateBaseline, recovery)
+  finishReviewedTask(f, name, risk, fullGateBaseline, recovery)
   say(`\n  spent ${formatAccounting(accounting)}`)
 }
 
@@ -11292,13 +11329,17 @@ const AUTOPILOT_QUEUE_STOPS = {
 // queue at its first remaining task, but an explicit round might have selected a later task.
 function roleResumeArgv({ role, task, command }, { treeDirty, noFull }) {
   if (!task) return null
-  if (role === 'reviewer') return treeDirty ? ['review', task] : null
+  if (role === 'reviewer') return treeDirty ? ['review', taskCommandArg(task)] : null
   if (role === 'executor') {
-    if (treeDirty) return ['round', task]
+    if (treeDirty) return ['round', taskCommandArg(task)]
     if (!command || command === 'build') return ['build', ...(noFull ? ['--no-full'] : [])]
   }
   return null
 }
+
+// The CLI treats an argument starting with -- as an option. Its task commands already accept
+// the legacy tasks/ spelling, which keeps handwritten filenames like --legacy.md positional.
+const taskCommandArg = (task) => task.startsWith('--') ? `tasks/${task}` : task
 
 function quoteRecoveryArg(arg) {
   return /^[\w./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`
@@ -11326,7 +11367,7 @@ function decideAutopilot(record, counts, limits, { treeDirty }) {
     if (spent.rounds >= limits.rounds) {
       return human(`${task} has had the ${limits.rounds} autopilot round(s) autopilot_rounds allows`)
     }
-    return { action: 'run', argv: ['round', task], spend: 'rounds',
+    return { action: 'run', argv: ['round', taskCommandArg(task)], spend: 'rounds',
       reason: `${kind}: one more executor round (${spent.rounds + 1}/${limits.rounds})` }
   }
   if (AUTOPILOT_GATE_KINDS.has(kind)) {
@@ -11334,7 +11375,7 @@ function decideAutopilot(record, counts, limits, { treeDirty }) {
       return human(`${task}: the fast gate ${kind === 'gate-timeout' ? 'timed out' : 'refused'} again` +
         ` after ${limits.gates} autopilot retr${limits.gates === 1 ? 'y' : 'ies'}`)
     }
-    return { action: 'run', argv: ['review', task], spend: 'gates',
+    return { action: 'run', argv: ['review', taskCommandArg(task)], spend: 'gates',
       reason: `${kind}: the gate is re-run on the same tree (${spent.gates + 1}/${limits.gates})` }
   }
   if (kind === 'role-timeout' || kind === 'credentials-expired') {
@@ -11430,7 +11471,9 @@ function runAutopilot(noFull) {
     })
     if (child.status === 0) {
       if (argv[0] === 'build') finish('finished', { reason: 'the queue is built' }, 0)
-      if (!specFiles().length) finish('finished', { reason: `${argv[1]} was the last task` }, 0)
+      if (!specFiles().length && !existsSync(PENDING_BUILD_GATE)) {
+        finish('finished', { reason: `${argv[1]} was the last task` }, 0)
+      }
       note({ event: 'committed', task: argv[1] })
       argv = ['build', ...(noFull ? ['--no-full'] : [])]
       continue
@@ -11761,6 +11804,11 @@ function clearSpecs() {
 function reviewSpecs(description, noFix) {
   setProviderBudgetPhase('planning')
   const { f, text: profileText } = profile()
+  if (existsSync(PENDING_BUILD_GATE)) {
+    const specs = specFiles()
+    if (!specs.length) die(PENDING_GATE_RETRY)
+    readPendingBuildGate(f, git('rev-parse', '--abbrev-ref', 'HEAD').trim(), specs)
+  }
   const planning = applyPlanningPolicy(description, profileText)
   let text = planning.text
 
@@ -12372,7 +12420,7 @@ function acceptHumanReview(attestationPath, signaturePath) {
   if (!specFiles().includes(file) || !changedFiles().length) die('human-reviewed task is not pending')
   const digest = deliveryDigest()
   if (digest !== a.artifact_digest) die('task delivery changed after the human attestation was prepared')
-  const { risk, fullGateBaseline, recovery } = prepareTaskReviewRisk(f, branch)
+  const { risk, fullGateBaseline, recovery } = prepareTaskReviewRisk(f, branch, file)
   const spec = readFileSync(join(QUEUE_DIR, file), 'utf8')
   const { topology, projectCriteria, acceptanceCases, contractDigest } = humanTaskContract(file, spec)
   if (contractDigest !== a.contract_digest) {
@@ -12457,7 +12505,7 @@ function acceptHumanReview(attestationPath, signaturePath) {
     topology,
   })
   commit(file, spec, resume?.ex || null, f, round, gateRedAttempts, 'human', [], digest, certification)
-  finishReviewedTask(f, risk, fullGateBaseline, recovery)
+  finishReviewedTask(f, file, risk, fullGateBaseline, recovery)
 }
 
 function humanReview(args) {
@@ -12937,7 +12985,10 @@ else if (cmd === 'done') {
         '  If you mean to commit it by hand and take no review at all, do that first: the spec\n' +
         '  being removed is the only statement of what the work had to be.')
   }
+  const { f } = profile()
+  const recovery = readPendingBuildGate(f, git('rev-parse', '--abbrev-ref', 'HEAD').trim())
   unlinkSync(file)
+  recordBuildTaskFinished(recovery, name)
   clearTaskRecoveryArtifacts(name)
   // The review history goes with the spec it was about. Left behind, it would be picked up by a
   // later task that happened to reuse the number, and handed to a reviewer as this task's open
@@ -12947,13 +12998,9 @@ else if (cmd === 'done') {
   say(`removed ${file} — its task was finished by hand.`)
   if (left.length) say(`queue: ${left.join(', ')}`)
   else {
-    // The rule build() applies at its own end: PLAN.md dies when the queue empties.
     say('queue is empty')
-    if (existsSync(PLAN)) {
-      unlinkSync(PLAN)
-      say(`  cleared ${PLAN} — the queue it planned is empty`)
-    }
-    clearRiskRecord()
+    if (recovery) say(PENDING_GATE_RETRY)
+    else clearCompletedQueue()
   }
 }
 else die(USAGE)

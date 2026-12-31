@@ -3178,6 +3178,8 @@ for (const finalState of ['missing-baseline', 'green', 'red']) {
       assert.equal(readFileSync(join(f.parent, 'full-log.txt'), 'utf8'), 'full\nfull\n')
       assert.equal(existsSync(f.specPath), false)
       assert.equal(latestTaskAudit(f).review.certification.population.state, 'complete')
+      const pending = JSON.parse(readFileSync(join(f.root, '.caw-tasks', '.pending-build-gate.json'), 'utf8'))
+      assert.deepEqual(pending.remaining, ['001_baseline-task.md'])
     }
   })
 }
@@ -7183,6 +7185,107 @@ test('autopilot reports the final full gate failure after credential recovery', 
   assert.match(result.stdout, /autopilot stopped: the full gate is red/)
   assert.match(result.stderr, /full gate is RED/)
   assert.doesNotMatch(result.stdout, /autopilot finished/)
+})
+
+test('credential recovery after a refused fast gate keeps the original autopilot full gate choice', () => {
+  const gateFast = `node -e "const fs=require('fs'), p=process.env.CAW_FAST_COUNT;` +
+    `const seen=fs.existsSync(p);fs.writeFileSync(p,'attempted');process.exit(seen?0:75)"`
+  for (const noFull of [false, true]) {
+    const f = fixture({ git: true, gateFast, gateFull: 'exit 1' })
+    configureProfileFields(f, { autopilot_reauth_cmd: 'exit 0' })
+    execFileSync('git', ['commit', '-qam', 'configure reauthentication'], { cwd: f.root })
+    queueRecoveryTask(f, '001_task.md')
+    const result = run(f, ['autopilot', ...(noFull ? ['--no-full'] : [])],
+      [recoveryDelivery(), credentialFailure('reviewer'), recoveryApproval], {
+        ...credentialTestEnv, CAW_FAST_COUNT: join(f.parent, 'fast-count'),
+      })
+    assert.equal(result.status, noFull ? 0 : 1, result.stderr || result.stdout)
+    const journal = autopilotJournal(f)
+    assert.deepEqual(journal.filter(({ event }) => event === 'stop').map(({ record }) => record.kind),
+      noFull ? ['gate-refused', 'credentials-expired'] : ['gate-refused', 'credentials-expired', 'full-gate-red'])
+    assert.match(result.stdout, noFull ? /autopilot finished/ : /autopilot stopped: the full gate is red/)
+  }
+})
+
+test('credential recovery rechecks a required baseline without a freshness proof before spending', () => {
+  const gateFull = `node -e "process.exit(Number(require('fs').readFileSync(process.env.CAW_FULL_INPUT)))"`
+  const f = fixture({ git: true, gateFull })
+  configureProjectPolicies(f, riskPolicySource, ['planning', 'gate'], 2)
+  const input = join(f.parent, 'full-gate-input')
+  writeFileSync(input, '0')
+  const env = { ...credentialTestEnv, CAW_FULL_INPUT: input }
+  const description = 'Create the fixture output'
+  const planned = run(f, ['plan', description], [
+    { envelope: envelope(population([{ case: 'fixture output', source: requestSource(description) }])) },
+    { envelope: envelope(plan()) }, { envelope: envelope(planReview()) },
+  ], env)
+  assert.equal(planned.status, 0, planned.stderr || planned.stdout)
+  const stopped = run(f, ['build'], [credentialFailure('executor')], env)
+  assert.equal(stopped.status, 1)
+  assert.match(stopped.stderr, /executor could not authenticate/)
+  const command = recoveryCommand(stopped)
+  assert.equal(command, 'node caw.mjs build')
+
+  writeFileSync(input, '1')
+  writeFileSync(f.calls, '')
+  const restarted = run(f, command, [recoveryDelivery(), recoveryApproval], env)
+  assert.equal(restarted.status, 1)
+  assert.match(restarted.stderr, /required full-gate baseline is RED; no executor ran/)
+  assert.deepEqual(calls(f), [])
+  assert.equal(existsSync(join(f.root, '.caw-tasks', '001_baseline-task.md')), true)
+})
+
+test('credential recovery retries an empty queue gate before allowing a new queue', () => {
+  const f = fixture({ git: true, gateFull: 'exit "${CAW_TEST_FULL_STATUS:-1}"' })
+  const task = '001_task.md'
+  queueRecoveryTask(f, task)
+  const stopped = run(f, ['build'], [recoveryDelivery(), credentialFailure('reviewer')], credentialTestEnv)
+  assert.match(stopped.stderr, /reviewer could not authenticate/)
+  const recovered = run(f, recoveryCommand(stopped), [recoveryApproval], credentialTestEnv)
+  assert.match(recovered.stderr, /full gate is RED/)
+  const planPath = join(f.root, '.caw-tasks', 'PLAN.md')
+  writeFileSync(planPath, '---\napproved: false\n---\n')
+  writeFileSync(f.calls, '')
+  const refusedPlan = run(f, ['plan', 'Draft a different queue'], [], credentialTestEnv)
+  assert.equal(refusedPlan.status, 1)
+  assert.match(refusedPlan.stderr, /previous queue still owes its full gate/)
+  assert.deepEqual(calls(f), [])
+
+  queueRecoveryTask(f, task)
+  const refusedBuild = run(f, ['build'], [], credentialTestEnv)
+  assert.equal(refusedBuild.status, 1)
+  assert.match(refusedBuild.stderr, /this plan WAS approved and something took the approval away/)
+  writeFileSync(planPath, '---\napproved: true\n---\n')
+  const unrelated = run(f, ['build'], [], credentialTestEnv)
+  assert.equal(unrelated.status, 1)
+  assert.match(unrelated.stderr, /tasks outside the interrupted build/)
+  rmSync(join(f.root, '.caw-tasks', task))
+  writeFileSync(planPath, '---\napproved: false\n---\n')
+  const finalized = run(f, ['build'], [], { ...credentialTestEnv, CAW_TEST_FULL_STATUS: '0' })
+  assert.equal(finalized.status, 0, finalized.stderr || finalized.stdout)
+  assert.match(finalized.stdout, /pending queue gates passed/)
+  assert.equal(existsSync(planPath), false)
+  assert.deepEqual(calls(f), [])
+
+  const description = 'Create the fixture output'
+  const newPlan = run(f, ['plan', description], [
+    { envelope: envelope(population([{ case: 'fixture output', source: requestSource(description) }])) },
+    { envelope: envelope(plan()) }, { envelope: envelope(planReview()) },
+  ], credentialTestEnv)
+  assert.equal(newPlan.status, 0, newPlan.stderr || newPlan.stdout)
+  assert.match(readFileSync(planPath, 'utf8'), /^approved: true$/m)
+})
+
+test('credential recovery uses a positional argument for a spec starting with --', () => {
+  const f = fixture({ git: true })
+  queueRecoveryTask(f, '--legacy.md')
+  const stopped = run(f, ['build'], [recoveryDelivery(), credentialFailure('reviewer')], credentialTestEnv)
+  assert.match(stopped.stderr, /reviewer could not authenticate/)
+  const command = recoveryCommand(stopped)
+  assert.equal(command, 'node caw.mjs review tasks/--legacy.md')
+  const resumed = run(f, command, [recoveryApproval], credentialTestEnv)
+  assert.equal(resumed.status, 0, resumed.stderr || resumed.stdout)
+  assert.equal(existsSync(join(f.root, '.caw-tasks', '--legacy.md')), false)
 })
 
 // Measured on one iOS install: a challenger reviewer died with the CLI's own sentence, the engine
