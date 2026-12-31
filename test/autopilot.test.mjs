@@ -50,6 +50,10 @@ test('expired credentials are re-authenticated only by a configured command, a b
   assert.equal(answer.action, 'run')
   assert.equal(answer.reauth, true)
   assert.deepEqual(answer.argv, ['review', task])
+  assert.deepEqual(decide({ ...record, role: 'executor' }, { reauth: 'x', treeDirty: true }).argv,
+    ['round', task])
+  assert.deepEqual(decide({ ...record, role: 'executor' }, { reauth: 'x', treeDirty: false }).argv,
+    ['build'])
   assert.equal(decide(record, { reauth: 'x', counts: { tasks: {}, reauths: 2 } }).action, 'stop')
 })
 

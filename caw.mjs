@@ -5736,11 +5736,19 @@ function agent(role, prompt, schema, f, spec, context = null) {
     // architect down with it. Nothing about the tree or the request is wrong when this fires.
     if (expired) {
       writeStopRecord('credentials-expired', { role, provider: binding.provider, task: spec || null })
+      const resume = roleResumeArgv(role, spec || null,
+        role === 'executor' && changedFiles().length > 0)
+      const planningRole = ['enumerator', 'architect', 'plan-reviewer'].includes(role)
+      const recovery = resume
+        ? `re-authenticate the ${binding.provider} CLI, then resume this task with:\n` +
+          `    node caw.mjs ${resume.join(' ')}\n`
+        : `re-authenticate the ${binding.provider} CLI and run the same command again.\n`
       die(`${role} could not authenticate: the provider says its credentials are expired or ` +
-        `rejected.\n  Nothing is wrong with the tree, the spec or the request — re-authenticate ` +
-        `the ${binding.provider} CLI and run the same command again.\n` +
-        `  A planning stage reuses whatever already answered, so the roles that finished are ` +
-        `not paid for twice.\n${failureText}`)
+        `rejected.\n  Nothing is wrong with the tree, the spec or the request — ${recovery}` +
+        (planningRole
+          ? `  A planning stage reuses whatever already answered, so the roles that finished are ` +
+            `not paid for twice.\n`
+          : '') + failureText)
     }
     // Measured on one iOS install: a challenger reviewer died on "You're out of usage credits",
     // the engine said `reviewer exited 1` and wrote no record, and autopilot stopped on `unknown
@@ -11220,6 +11228,16 @@ const AUTOPILOT_QUEUE_STOPS = {
   'batch-gate-refused': 'the batch gate refused to run',
 }
 
+// The advice printed at a provider stop and autopilot's resume must name the same operation.
+// A task is handed back to its reviewer when that role died, and to another executor round only
+// when an executor's edits are already in the tree. With no dirty delivery, build is safe.
+function roleResumeArgv(role, task, treeDirty) {
+  if (!task) return null
+  if (role === 'reviewer') return ['review', task]
+  if (role === 'executor') return treeDirty ? ['round', task] : ['build']
+  return null
+}
+
 // The whole policy, pure so it can be read and tested apart from the processes it drives.
 // `counts` is per task and per run; the caller increments what the answer spends.
 function decideAutopilot(record, counts, limits, { treeDirty }) {
@@ -11238,11 +11256,6 @@ function decideAutopilot(record, counts, limits, { treeDirty }) {
   }
   if (!task) return human(`${kind} names no task`)
   const spent = counts.tasks[task] || { rounds: 0, gates: 0, resumes: 0 }
-  // The role that died decides where the task resumes: an executor's round is re-run, a
-  // reviewer's judgement is re-asked of the tree already there.
-  const resumeRole = (role) => role === 'reviewer' ? { argv: ['review', task] }
-    : role === 'executor' ? { argv: treeDirty ? ['round', task] : ['build'] }
-      : null
   if (AUTOPILOT_ROUND_KINDS.has(kind)) {
     if (spent.rounds >= limits.rounds) {
       return human(`${task} has had the ${limits.rounds} autopilot round(s) autopilot_rounds allows`)
@@ -11259,7 +11272,7 @@ function decideAutopilot(record, counts, limits, { treeDirty }) {
       reason: `${kind}: the gate is re-run on the same tree (${spent.gates + 1}/${limits.gates})` }
   }
   if (kind === 'role-timeout' || kind === 'credentials-expired') {
-    const resume = resumeRole(record.role)
+    const resume = roleResumeArgv(record.role, task, treeDirty)
     if (!resume) return human(`${kind} in ${record.role || 'an unknown role'}, which autopilot does not resume`)
     if (spent.resumes >= limits.resumes) {
       return human(`${task}: ${record.role} failed again after ${limits.resumes} autopilot resume(s)`)
@@ -11269,10 +11282,10 @@ function decideAutopilot(record, counts, limits, { treeDirty }) {
       if (counts.reauths >= limits.reauthMax) {
         return human(`credentials expired again after ${limits.reauthMax} re-authentication(s)`)
       }
-      return { action: 'run', argv: resume.argv, spend: 'resumes', reauth: true,
+      return { action: 'run', argv: resume, spend: 'resumes', reauth: true,
         reason: `${kind} in ${record.role}: re-authenticate, then resume` }
     }
-    return { action: 'run', argv: resume.argv, spend: 'resumes',
+    return { action: 'run', argv: resume, spend: 'resumes',
       reason: `${kind} in ${record.role}: resume the task (${spent.resumes + 1}/${limits.resumes})` }
   }
   return human(kind === 'unknown' ? 'the run stopped without a stop record' : `${kind} is a decision`)

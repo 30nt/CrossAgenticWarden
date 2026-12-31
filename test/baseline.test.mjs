@@ -334,7 +334,8 @@ export default {
       state: 'delivery-tree', by: 'native-policy', probe: null,
     }
     if (input.role === 'reviewer') descriptor.guarantees.writeScope = {
-      state: 'isolated-review-surface', by: 'isolated-surface',
+      state: 'isolated-review-surface',
+      by: process.env.CAW_TEST_REVIEWER_NO_BOUNDARY === '1' ? 'native-policy' : 'isolated-surface',
       probe: { cliVersion: input.cliVersion, id: 'fixture-review-boundary-v2' },
     }
     return descriptor
@@ -352,6 +353,12 @@ export default {
       }
     }
     return base.verifyGuaranteeProbe(input)
+  },
+  buildInvocation(input) {
+    const execution = process.env.CAW_TEST_REVIEWER_NO_BOUNDARY === '1' && input.role === 'reviewer'
+      ? { ...input.execution, writeBoundaryBy: 'native-policy' }
+      : input.execution
+    return base.buildInvocation({ ...input, execution })
   },
   decodeSuccess(stdout, input) {
     const decoded = base.decodeSuccess(stdout, input)
@@ -6999,6 +7006,72 @@ test('an expired credential is told apart from an ordinary provider failure', ()
     'ENOENT: no such file or directory',
     '',
   ]) assert.equal(expiredCredentials(text), false, text)
+})
+
+test('expired credential recovery advice follows the stopped role and current tree', () => {
+  const task = '001_credential-recovery.md'
+  const scenarios = [
+    {
+      name: 'dirty executor', command: ['build', '--no-full'], task,
+      responses: [{ role: 'executor', status: 1, stderr: 'credentials rejected',
+        writeFiles: { 'src/partial.txt': 'executor edits\n' } }],
+      advice: /node caw\.mjs round 001_credential-recovery\.md/,
+      absent: /same command again|planning stage reuses/,
+    },
+    {
+      name: 'clean executor', command: ['build', '--no-full'], task,
+      responses: [{ role: 'executor', status: 1, stderr: 'credentials rejected' }],
+      advice: /node caw\.mjs build/,
+      absent: /same command again|planning stage reuses/,
+    },
+    {
+      name: 'reviewer', command: ['build', '--no-full'], task,
+      responses: [
+        { role: 'executor', writeFiles: { 'src/delivery.txt': 'ready for review\n' },
+          envelope: envelope(delivery('wrote the delivery')) },
+        { role: 'reviewer', status: 1, stderr: 'credentials rejected' },
+      ],
+      advice: /node caw\.mjs review 001_credential-recovery\.md/,
+      absent: /same command again|planning stage reuses/,
+    },
+    {
+      name: 'planning role after earlier answers',
+      command: ['plan', 'Create the fixture output'],
+      responses: [
+        { role: 'enumerator', envelope: envelope(population([{
+          case: 'fixture output', source: requestSource('Create the fixture output'),
+        }])) },
+        { role: 'architect', envelope: envelope(plan()) },
+        { role: 'plan-reviewer', status: 1, stderr: 'credentials rejected' },
+      ],
+      advice: /run the same command again[\s\S]*planning stage reuses whatever already answered/,
+      absent: /node caw\.mjs (?:round|review|build)/,
+    },
+  ]
+
+  for (const scenario of scenarios) {
+    const f = fixture({ git: true })
+    if (scenario.task) {
+      mkdirSync(join(f.root, '.caw-tasks'), { recursive: true })
+      writeFileSync(join(f.root, '.caw-tasks', scenario.task),
+        '---\ntitle: Credential recovery\n---\n\n## Done when\n- The delivery is present.\n')
+    }
+    const stopRecord = join(f.parent, 'stop.json')
+    // This test observes failure advice after a fake provider call; it does not measure the
+    // review write boundary, which is unavailable on some hosts running the baseline suite.
+    const result = run(f, scenario.command, scenario.responses, {
+      CAW_STOP_RECORD: stopRecord, CAW_TEST_REVIEWER_NO_BOUNDARY: '1',
+    })
+    assert.equal(result.status, 1, `${scenario.name}: ${result.stdout}\n${result.stderr}`)
+    assert.match(result.stderr, scenario.advice, scenario.name)
+    assert.doesNotMatch(result.stderr, scenario.absent, scenario.name)
+    assert.deepEqual(JSON.parse(readFileSync(stopRecord, 'utf8')), {
+      version: 1, kind: 'credentials-expired', command: scenario.command[0],
+      role: scenario.name === 'planning role after earlier answers' ? 'plan-reviewer'
+        : scenario.name === 'reviewer' ? 'reviewer' : 'executor',
+      provider: 'test-claude', task: scenario.task || null,
+    })
+  }
 })
 
 // Measured on one iOS install: a challenger reviewer died with the CLI's own sentence, the engine
