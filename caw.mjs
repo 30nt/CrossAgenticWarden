@@ -19,7 +19,8 @@
 
 import { spawnSync, spawn, execFileSync } from 'node:child_process'
 import {
-  appendFileSync, chmodSync, closeSync, cpSync, existsSync, fsyncSync, lstatSync, mkdirSync,
+  appendFileSync, chmodSync, closeSync, constants as fsFlags, cpSync, existsSync,
+  fstatSync, fsyncSync, lstatSync, mkdirSync, readSync,
   mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync,
   symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs'
@@ -3681,6 +3682,10 @@ function writeRoundState(file, state) {
   if (bytes.length > ROUND_STATE_MAX) {
     die(`review history for ${file} is ${bytes.length} bytes; limit is ${ROUND_STATE_MAX}`)
   }
+  writeRoundFile(file, target, bytes)
+}
+
+function writeRoundFile(file, target, bytes) {
   mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
   const temp = `${target}.tmp-${process.pid}-${createHash('sha256').update(String(Date.now())).digest('hex').slice(0, 8)}`
   let fd = null
@@ -3699,7 +3704,60 @@ function writeRoundState(file, state) {
   }
 }
 
-const clearRoundState = (file) => { try { unlinkSync(roundStatePath(file)) } catch { /* never written */ } }
+// A single canonical answer fits in 4 MiB, but three valid answers need not fit in
+// the 8 MiB history. Store large proposals beside it, before publishing their references.
+// Derive the entire name here. A writable state file never chooses a path to read or remove.
+const mutationPrefix = (file) => '.mutation-' + createHash('sha256').update(file).digest('hex') + '-'
+const mutationBlob = (file, digest) => join(QUEUE_DIR, mutationPrefix(file) + digest + '.json')
+
+function replayForStorage(replay) {
+  const pending = replay.pending.map(({ mutation, patch_sha256 }) => {
+    if (Buffer.byteLength(JSON.stringify(mutation, null, 2)) <= 64 * 1024) {
+      return { mutation, patch_sha256 }
+    }
+    const bytes = Buffer.from(JSON.stringify(mutation))
+    if (bytes.length > FINAL_VALUE_MAX) throw new Error('mutation exceeds the canonical value limit')
+    const sha256 = createHash('sha256').update(bytes).digest('hex')
+    writeRoundFile(replay.task, mutationBlob(replay.task, sha256), bytes)
+    return { sha256, patch_sha256 }
+  })
+  return { ...replay, pending }
+}
+
+function readMutationBlob(file, digest) {
+  if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)) {
+    throw new Error('invalid mutation proposal digest')
+  }
+  const path = mutationBlob(file, digest)
+  if (!lstatSync(path).isFile()) throw new Error('mutation proposal must be a regular file')
+  const fd = openSync(path, fsFlags.O_RDONLY | fsFlags.O_NOFOLLOW | fsFlags.O_NONBLOCK)
+  try {
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || stat.size > FINAL_VALUE_MAX) throw new Error('invalid mutation proposal size')
+    const bytes = Buffer.alloc(stat.size)
+    let offset = 0
+    while (offset < bytes.length) {
+      const n = readSync(fd, bytes, offset, bytes.length - offset, null)
+      if (!n) throw new Error('incomplete mutation proposal')
+      offset += n
+    }
+    if (createHash('sha256').update(bytes).digest('hex') !== digest) {
+      throw new Error('mutation proposal digest mismatch')
+    }
+    return JSON.parse(bytes.toString('utf8'))
+  } finally { closeSync(fd) }
+}
+
+function clearRoundState(file) {
+  try { unlinkSync(roundStatePath(file)) } catch { /* never written */ }
+  if (!existsSync(QUEUE_DIR)) return
+  const prefix = mutationPrefix(file)
+  for (const name of readdirSync(QUEUE_DIR)) {
+    if (name.startsWith(prefix) && /^[0-9a-f]{64}\.json$/.test(name.slice(prefix.length))) {
+      try { unlinkSync(join(QUEUE_DIR, name)) } catch { /* best-effort cleanup after commit */ }
+    }
+  }
+}
 
 // What makes two specs "the same spec", and deliberately not byte equality. A Windows working
 // tree holds CRLF, so an editor rewriting line endings on save would trip a queue nobody
@@ -9705,7 +9763,7 @@ const replayableReviewFindings = (history) => openItems(history)
 // extra baseline. A patch the new delivery no longer applies to is `unavailable`: the finding
 // goes to the reviewer as before, and nothing is passed off as proof.
 function measureExecutorMutations(mutations, f, spec, expectedDigest, reviewFindings = [],
-  pending = []) {
+  pending = [], checkpoint = null) {
   const results = []
   const runnable = []
   const seen = new Set()
@@ -9720,12 +9778,17 @@ function measureExecutorMutations(mutations, f, spec, expectedDigest, reviewFind
       path: mutation.path, breaks: mutation.breaks,
     }
     const problem = executorMutationProblem(mutation, seen)
-      || (runnable.length >= carried.length + EXECUTOR_MUTATIONS_MAX
+      || (runnable.length >= Math.min(MAX_PENDING_MUTATIONS, carried.length + EXECUTOR_MUTATIONS_MAX)
         ? `beyond the ${EXECUTOR_MUTATIONS_MAX}-mutation limit` : null)
     seen.add(mutation.id)
     results.push(problem ? { ...row, state: 'unavailable', reason: problem } : row)
     if (!problem) runnable.push({ mutation, row: results.at(-1) })
   }
+  // A process can die while any later gate runs. Until the whole batch returns, recover
+  // every admitted candidate as an untrusted proposal, including the ones still unmeasured.
+  const candidates = runnable.slice(carried.length).map(({ mutation }) =>
+    ({ mutation, patch_sha256: null }))
+  if (candidates.length && checkpoint) checkpoint([...pending, ...candidates])
   for (const finding of reviewFindings) {
     const row = {
       id: finding.id, source: 'reviewer', criterion_ids: finding.criterion_ids,
@@ -9792,8 +9855,10 @@ function measureExecutorMutations(mutations, f, spec, expectedDigest, reviewFind
     if (mutation && event.state === 'confirmed-weak') {
       const edit = JSON.stringify({ find: mutation.find, replace: mutation.replace })
       row.edit = boundedUtf8HeadTail(edit, 1024).text
-      if (!pending.some((entry) => entry.mutation === mutation ||
-          (entry.mutation.path === mutation.path && entry.patch_sha256 === event.patch_sha256))) {
+      const prior = pending.find((entry) => entry.mutation === mutation ||
+        (entry.mutation.path === mutation.path && entry.patch_sha256 === event.patch_sha256))
+      if (prior) prior.patch_sha256 = event.patch_sha256
+      else {
         if (pending.length >= MAX_PENDING_MUTATIONS) {
           throw new Error('too many pending mutations to retain for review')
         }
@@ -10034,16 +10099,19 @@ function mutationReplayForRound(saved, task, round) {
   if (saved?.task !== task || saved.round !== round) return replay
   if (Number.isSafeInteger(saved.retries) && saved.retries >= 0 &&
       saved.retries <= MAX_MUTATION_RETRIES) replay.retries = saved.retries
-  if (!Array.isArray(saved.pending)) return replay
+  if (!Array.isArray(saved.pending) || saved.pending.length > MAX_PENDING_MUTATIONS) {
+    throw new Error('invalid pending mutation count')
+  }
   const seen = new Set()
   for (const entry of saved.pending) {
-    const mutation = entry?.mutation
+    const mutation = entry?.sha256 === undefined ? entry?.mutation : readMutationBlob(task, entry.sha256)
     if (canonicalIssue(SCHEMA.delivery.properties.mutations.items, mutation) ||
-        executorMutationProblem(mutation, seen) || typeof entry.patch_sha256 !== 'string' ||
-        !/^[a-f0-9]{64}$/.test(entry.patch_sha256)) continue
+        executorMutationProblem(mutation, seen) || (entry.patch_sha256 !== null &&
+          (typeof entry.patch_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(entry.patch_sha256)))) {
+      throw new Error('invalid pending mutation proposal')
+    }
     seen.add(mutation.id)
     replay.pending.push({ mutation, patch_sha256: entry.patch_sha256 })
-    if (replay.pending.length === MAX_PENDING_MUTATIONS) break
   }
   return replay
 }
@@ -10697,7 +10765,9 @@ function runTask(file, f, profileText, opts = {}) {
       const required = deliveryProof.effective === 'required'
       const namedMutations = required && startAt !== 'gate' ? ex.mutations : []
       try { mutationFact = measureExecutorMutations(namedMutations, f, file, deliveryDigest(),
-        replayableReviewFindings(history), required ? replay.pending : []) }
+        replayableReviewFindings(history), required ? replay.pending : [], (pending) =>
+          saveRound({ ...replay, pending }, file, spec, ex, history, round, how, noted,
+            taskAccounting(), runtimeHistory, weakVerification, gateFact)) }
       catch (error) { die(`${file} — executor mutations: ${error?.message || error}`) }
       const survived = mutationFact.results.filter((row) => row.state === 'survived')
       const retryMutation = startAt !== 'gate' && survived.length > 0 &&
@@ -10705,7 +10775,7 @@ function runTask(file, f, profileText, opts = {}) {
       if (retryMutation) replay.retries += 1
       // Checkpoint before diagnostics and before spending the retry. A failed reviewer can
       // also resume from here, including after the last permitted retry.
-      if (survived.length) {
+      if (survived.length || namedMutations?.length) {
         saveRound(replay, file, spec, ex, history, round, how, noted, taskAccounting(), runtimeHistory,
           weakVerification, gateFact)
       }
@@ -11019,7 +11089,9 @@ function runTask(file, f, profileText, opts = {}) {
 
     const adj = adjudicate(history, rv.carried)
     round++
-    replay = mutationReplayForRound(null, file, round + 1)
+    // An advisory pass records findings, but it never measured or certified the delivery.
+    replay = gateUnavailable ? { ...replay, round: round + 1 }
+      : mutationReplayForRound(null, file, round + 1)
     unchangedReturns = 0
     recordWeakVerification(file, round, weakVerification)
     const added = ingest(history, rv, round, weakEvents, reviewerRuntime)
@@ -11121,7 +11193,7 @@ function saveRound(replay, file, spec, ex, history, round, how, noted, taskAccou
     project_policies: projectPolicySnapshot(),
     weak_verification: weakVerification,
     gate_fact: gateFact,
-    mutation_replay: replay,
+    mutation_replay: replayForStorage(replay),
     // Kept so that a `review` which approves has a delivery to commit. A hand-finished task has
     // no executor of its own, and a commit with an empty summary line is one nobody can read
     // back later.

@@ -6154,24 +6154,29 @@ const executorMutations = [
     find: 'label=x', replace: 'label=y', breaks: 'the label' },
 ]
 
-function interruptedMutationFixture({ writeFiles, gateFast = mutationGate } = {}) {
-  const f = fixture({ git: true, gateFast })
+function mutationFixture({ gateFast = mutationGate, gateUnavailableReview } = {}) {
+  const f = fixture({ git: true, gateFast, gateUnavailableReview })
   const gateLog = join(f.parent, 'gate-calls.log')
   const spec = '001_task.md'
   mkdirSync(join(f.root, '.caw-tasks'), { recursive: true })
   writeFileSync(join(f.root, '.caw-tasks', spec),
     '---\ntitle: Task\n---\n\n## Must cover\n- The value and the label are kept.\n')
-  const interrupted = run(f, ['build'], [
+  return { f, spec, env: { CAW_GATE_LOG: gateLog },
+    statePath: join(f.root, '.caw-tasks', `.round-${spec}.json`) }
+}
+
+function interruptedMutationFixture({ writeFiles, ...options } = {}) {
+  const setup = mutationFixture(options)
+  const interrupted = run(setup.f, ['build'], [
     { writeFiles: { 'src/output.txt': 'value=42\nlabel=x\n' },
       envelope: envelope(delivery('first', [], executorMutations)) },
     { role: 'executor', writeFiles, status: 1, stderr: '401 Unauthorized: token expired',
       envelope: { result: 'authentication refused', terminal_reason: 'authentication' } },
-  ], { CAW_GATE_LOG: gateLog })
+  ], setup.env)
   assert.equal(interrupted.status, 1)
   assert.match(interrupted.stderr, /401 Unauthorized: token expired/)
   assert.match(interrupted.stdout, /mutation retry 1\/2/)
-  return { f, spec, env: { CAW_GATE_LOG: gateLog },
-    statePath: join(f.root, '.caw-tasks', `.round-${spec}.json`) }
+  return setup
 }
 
 test('a surviving executor mutation goes back to the executor before any reviewer is paid',
@@ -6231,6 +6236,98 @@ function reviewerMutations(f) {
     note.startsWith('fake-prompt-echo:'))
   return JSON.parse(echo.slice('fake-prompt-echo:'.length))
 }
+
+test('an advisory review preserves the mutation and retry count until the gate recovers',
+  { skip: claudeOuterProfileSkip() }, () => {
+  const gateFast = mutationGate.replace('const f=', 'if(process.env.CAW_TEST_REFUSE)process.exit(75);const f=')
+  const { f, env, spec, statePath } = interruptedMutationFixture({ gateFast, gateUnavailableReview: 'true' })
+  const advisory = run(f, ['review', spec], [{ envelope: mutationReview().envelope }],
+    { ...env, CAW_TEST_REFUSE: 'yes' })
+  assert.equal(advisory.status, 1)
+  assert.match(advisory.stdout + advisory.stderr, /advisory review finished/)
+  const saved = JSON.parse(readFileSync(statePath, 'utf8'))
+  assert.equal(saved.round, 1)
+  assert.equal(saved.mutation_replay.round, 2)
+  assert.equal(saved.mutation_replay.retries, 1)
+  assert.deepEqual(saved.mutation_replay.pending.map((row) => row.mutation), [executorMutations[1]])
+  const result = run(f, ['review', spec], [mutationReview()], env)
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.deepEqual(reviewerMutations(f), ['m-label (src/output.txt) — survived'])
+})
+
+test('SIGKILL during the second mutation leaves the first survivor replayable by review',
+  { skip: claudeOuterProfileSkip() }, async () => {
+  // Signal the harness only once the second edit has reached its gate.
+  const gateFast = mutationGate.replace('process.exit(',
+    "const p=process.env.CAW_TEST_PAUSE;if(p&&t.includes('value=41')){f.writeFileSync(p,'ready');" +
+    "for(let i=0;i<500&&!f.existsSync(p+'.done');i++)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20)}process.exit(")
+  const { f, env, spec, statePath } = mutationFixture({ gateFast })
+  const marker = join(f.parent, 'second-gate')
+  writeFileSync(f.queue, JSON.stringify([
+    { writeFiles: { 'src/output.txt': 'value=42\nlabel=x\n' },
+      envelope: envelope(delivery('first', [], [...executorMutations].reverse())) },
+  ]))
+  const child = spawn(process.execPath, ['caw.mjs', 'build'], {
+    cwd: f.root, stdio: 'ignore',
+    // The killed engine cannot clean up its scratch copy. Keep it under the fixture.
+    env: { ...process.env, ...env, TMPDIR: f.parent, TEMP: f.parent, TMP: f.parent,
+      CAW_CLAUDE: FAKE, CAW_FAKE_QUEUE: f.queue,
+      CAW_FAKE_CALLS: f.calls, CAW_TEST_PAUSE: marker },
+  })
+  const exited = new Promise((done) => child.once('exit', (code, signal) => done(signal)))
+  try {
+    for (let i = 0; i < 1200 && !existsSync(marker) && child.exitCode === null; i++) {
+      await new Promise((done) => setTimeout(done, 25))
+    }
+    assert.equal(existsSync(marker), true, 'the second mutation reached its gate')
+  } finally {
+    child.kill('SIGKILL')
+    writeFileSync(marker + '.done', '')
+  }
+  assert.equal(await exited, 'SIGKILL')
+  const saved = JSON.parse(readFileSync(statePath, 'utf8'))
+  assert.deepEqual(saved.mutation_replay.pending.map((row) => row.patch_sha256), [null, null])
+  const result = run(f, ['review', spec], [mutationReview(['executor-mutation:m-value'])], env)
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.deepEqual(reviewerMutations(f), [
+    'm-label (src/output.txt) — survived', 'm-value (src/output.txt) — caught',
+  ])
+})
+
+test('three large mutation proposals survive a failed reviewer without overflowing round history',
+  { skip: claudeOuterProfileSkip() }, () => {
+  const { f, env, spec, statePath } = mutationFixture()
+  const attempts = [1, 2, 3].map((i) => ({
+    writeFiles: { 'src/output.txt': 'value=42\nlabel=x\n' },
+    envelope: envelope(delivery('attempt ' + i, [], [{ ...executorMutations[1],
+      id: 'large-' + i, replace: 'label=' + i + 'x'.repeat(2_900_000) }])),
+  }))
+  const failure = run(f, ['build'], [...attempts,
+    { role: 'reviewer', status: 1, stderr: 'review interrupted', envelope: { result: 'interrupted' } },
+  ], env)
+  assert.equal(failure.status, 1)
+  assert.match(failure.stderr, /review interrupted/)
+  const state = readFileSync(statePath, 'utf8')
+  assert.ok(state.length < 64 * 1024)
+  const { pending } = JSON.parse(state).mutation_replay
+  assert.equal(new Set(pending.map((row) => row.sha256)).size, 3)
+  const queue = join(f.root, '.caw-tasks')
+  const blobs = readdirSync(queue).filter((name) => name.startsWith('.mutation-'))
+  assert.equal(blobs.length, 3)
+  const path = join(queue, blobs.find((name) => name.endsWith(pending[2].sha256 + '.json')))
+  const bytes = readFileSync(path)
+  writeFileSync(path, '{}')
+  const corrupt = run(f, ['review', spec], [mutationReview()], env)
+  assert.equal(corrupt.status, 1)
+  assert.match(corrupt.stderr, /mutation proposal digest mismatch/)
+  writeFileSync(path, bytes)
+  const result = run(f, ['review', spec], [
+    { ...mutationReview(), echoPromptMatch: 'large-[123] \\(src/output.txt\\) — survived' },
+  ], env)
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.deepEqual(reviewerMutations(f), [1, 2, 3].map((i) => 'large-' + i + ' (src/output.txt) — survived'))
+  assert.ok(blobs.every((name) => !existsSync(join(queue, name))))
+})
 
 for (const edited of [false, true]) {
   test('round replays a survivor omitted by the next executor after 401, ' +
