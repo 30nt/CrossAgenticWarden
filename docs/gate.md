@@ -131,11 +131,12 @@ weak finding then blocks the task on a test gap that does not exist. Within one 
 engine asks a weak gate once per exact delivery digest and patch: a green baseline and a caught
 or surviving mutation are reused, a red, timed-out or refused run is asked again.
 
-When an executor mutation survives, its compact result and retry count are also saved in that
-task's round state before the executor retry starts. A resumed executor or reviewer sees it only
-when the task, next executor attempt, and delivery digest still match; changing the delivery or
-moving to another round drops the old measurement. A reviewer receives the result only for the
-exact delivery it judges.
+If an executor mutation survives, CAW saves its edit and patch digest in the task's round state
+before retrying. `round` replays the edit before the next executor call. After a green fast gate,
+both `round` and `review` check the edit on the current delivery even if the executor omitted it.
+Only a measured result can support a review. An edit that no longer applies is reported as
+unavailable. The two mutation retries are shared across invocations and gate confirmations
+until the reviewer finishes the round.
 
 ```bash
 while IFS= read -r id; do [ -n "$id" ] && printf '%s\n' "$id"; done \
