@@ -6255,8 +6255,7 @@ test('an advisory review preserves the mutation and retry count until the gate r
   assert.deepEqual(reviewerMutations(f), ['m-label (src/output.txt) — survived'])
 })
 
-test('SIGKILL during the second mutation leaves the first survivor replayable by review',
-  { skip: claudeOuterProfileSkip() }, async () => {
+async function killedMutationBatch() {
   // Signal the harness only once the second edit has reached its gate.
   const gateFast = mutationGate.replace('process.exit(',
     "const p=process.env.CAW_TEST_PAUSE;if(p&&t.includes('value=41')){f.writeFileSync(p,'ready');" +
@@ -6287,11 +6286,60 @@ test('SIGKILL during the second mutation leaves the first survivor replayable by
   assert.equal(await exited, 'SIGKILL')
   const saved = JSON.parse(readFileSync(statePath, 'utf8'))
   assert.deepEqual(saved.mutation_replay.pending.map((row) => row.patch_sha256), [null, null])
+  return { f, env, spec, statePath }
+}
+
+test('SIGKILL during the second mutation leaves the first survivor replayable by review',
+  { skip: claudeOuterProfileSkip() }, async () => {
+  const { f, env, spec } = await killedMutationBatch()
   const result = run(f, ['review', spec], [mutationReview(['executor-mutation:m-value'])], env)
   assert.equal(result.status, 0, result.stdout + result.stderr)
   assert.deepEqual(reviewerMutations(f), [
     'm-label (src/output.txt) — survived', 'm-value (src/output.txt) — caught',
   ])
+})
+
+for (const id of ['m-value', 'm-new']) {
+  test('round after SIGKILL measures the new mutation with ' +
+    (id === 'm-value' ? 'the caught candidate’s ID' : 'a fresh ID'),
+    { skip: claudeOuterProfileSkip() }, async () => {
+    const { f, env, spec, statePath } = await killedMutationBatch()
+    // The old value=41 is caught. The gate accepts value=420 because it checks a substring.
+    // Strengthen the label check so only the new edit can buy an executor retry.
+    const replacement = { ...executorMutations[0], id, replace: 'value=420' }
+    const answer = { envelope: envelope(delivery('check label', [], [replacement])) }
+    const result = run(f, ['round', spec], [
+      { ...answer, writeFiles: { 'src/check-label': 'checked\n' } }, answer, answer,
+      mutationReview(['executor-mutation:' + id]),
+    ], env)
+    const output = result.stdout + result.stderr
+    assert.match(calls(f)[1].input, /m-value \(src\/output.txt\) — caught/)
+    assert.match(calls(f)[1].input, /m-label \(src\/output.txt\) — survived/)
+    assert.doesNotMatch(output, /duplicate id/)
+    assert.ok(output.includes(id + ' (src/output.txt) — survived'), output)
+    assert.match(output, /mutation retry 1\/2/)
+    assert.equal(result.status, 1, output)
+    assert.ok(result.stderr.includes('unknown executor-mutation evidence reference ' + id), output)
+    const saved = JSON.parse(readFileSync(statePath, 'utf8'))
+    assert.deepEqual(saved.mutation_replay.pending.map((row) => row.mutation),
+      [executorMutations[1], replacement])
+  })
+}
+
+test('a confirmed survivor keeps its edit but cannot lend caught evidence to a duplicate mutation ID',
+  { skip: claudeOuterProfileSkip() }, async () => {
+  const { f, env, spec, statePath } = await killedMutationBatch()
+  const collision = { ...executorMutations[0], id: 'm-label', replace: 'value=420' }
+  const result = run(f, ['round', spec], [
+    { writeFiles: { 'src/check-label': 'checked\n' },
+      envelope: envelope(delivery('check label', [], [collision])) },
+    mutationReview(['executor-mutation:m-label']),
+  ], env)
+  assert.match(result.stdout, /duplicate id m-label/)
+  assert.equal(result.status, 1, result.stdout + result.stderr)
+  assert.match(result.stderr, /unknown executor-mutation evidence reference m-label/)
+  const saved = JSON.parse(readFileSync(statePath, 'utf8'))
+  assert.deepEqual(saved.mutation_replay.pending.map((row) => row.mutation), [executorMutations[1]])
 })
 
 test('three large mutation proposals survive a failed reviewer without overflowing round history',

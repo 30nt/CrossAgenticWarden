@@ -621,6 +621,11 @@ function reviewContractIssue(verdict, { criteria = [], surfaces = [], transition
     reviewMutations: new Set(mutations.filter((row) => row.source === 'reviewer' &&
       row.state === 'caught').map((row) => row.id)),
   }
+  // An executor reference names only the ID. A duplicate edit rejected as unavailable
+  // must not be able to borrow a caught result from the original edit with that ID.
+  for (const row of mutations) {
+    if (row.source !== 'reviewer' && row.state !== 'caught') sources.mutations.delete(row.id)
+  }
   const survivedReview = new Set(mutations.filter((row) => row.source === 'reviewer' &&
     row.state === 'survived').map((row) => row.id))
   const checkRefs = (refs, label, requireTrusted = false) => {
@@ -9852,6 +9857,14 @@ function measureExecutorMutations(mutations, f, spec, expectedDigest, reviewFind
       Object.assign(row, { state: 'unavailable', reason: result?.error || 'mutation unavailable' })
       continue
     }
+    // A batch interrupted before its results were saved also left unmeasured candidates.
+    // Once caught, those edits must release their IDs before the next executor answers.
+    // Keep confirmed survivors for the reviewer even if a later gate catches them.
+    if (mutation && event.state === 'mutation-caught') {
+      const candidate = pending.findIndex((entry) =>
+        entry.mutation === mutation && entry.patch_sha256 === null)
+      if (candidate !== -1) pending.splice(candidate, 1)
+    }
     if (mutation && event.state === 'confirmed-weak') {
       const edit = JSON.stringify({ find: mutation.find, replace: mutation.replace })
       row.edit = boundedUtf8HeadTail(edit, 1024).text
@@ -10866,7 +10879,7 @@ function runTask(file, f, profileText, opts = {}) {
           ? '\n\nThe executor named mutations its tests should catch, and the engine ran the' +
             ' gate on each against this exact delivery:\n\n  - ' +
             executorMutationRows(measuredMutations).map(renderMutationRow).join('\n  - ') +
-            '\n\nA caught one is engine evidence you may cite as `executor-mutation:<id>`; it' +
+            '\n\nA caught one with a unique ID is engine evidence you may cite as `executor-mutation:<id>`; it' +
             ' does not settle a criterion by itself. Look for the mutation the executor did not name.'
           : '',
         reviewMutationRows(measuredMutations).length
