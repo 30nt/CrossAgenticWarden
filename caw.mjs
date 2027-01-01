@@ -19,7 +19,8 @@
 
 import { spawnSync, spawn, execFileSync } from 'node:child_process'
 import {
-  appendFileSync, chmodSync, closeSync, cpSync, existsSync, fsyncSync, lstatSync, mkdirSync,
+  appendFileSync, chmodSync, closeSync, constants as fsFlags, cpSync, existsSync,
+  fstatSync, fsyncSync, lstatSync, mkdirSync, readSync,
   mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync,
   symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs'
@@ -157,6 +158,7 @@ const MAX_GATE_RETRIES = 2 // executor retries after a provider-free red confirm
 // times per review round.
 const EXECUTOR_MUTATIONS_MAX = 8
 const MAX_MUTATION_RETRIES = 2
+const MAX_PENDING_MUTATIONS = EXECUTOR_MUTATIONS_MAX * (1 + MAX_MUTATION_RETRIES)
 const EXECUTOR_TOOL_EVENT_LIMIT_MAX = 10_000
 const EXECUTOR_EVENT_BYTE_LIMIT_MAX = 256 * 1024 * 1024
 const EXECUTOR_BUDGET_CLASSES = Object.freeze(['small', 'normal', 'large'])
@@ -618,6 +620,11 @@ function reviewContractIssue(verdict, { criteria = [], surfaces = [], transition
     // The same, for a reviewer's own captured mutation replayed against the new delivery.
     reviewMutations: new Set(mutations.filter((row) => row.source === 'reviewer' &&
       row.state === 'caught').map((row) => row.id)),
+  }
+  // An executor reference names only the ID. A duplicate edit rejected as unavailable
+  // must not be able to borrow a caught result from the original edit with that ID.
+  for (const row of mutations) {
+    if (row.source !== 'reviewer' && row.state !== 'caught') sources.mutations.delete(row.id)
   }
   const survivedReview = new Set(mutations.filter((row) => row.source === 'reviewer' &&
     row.state === 'survived').map((row) => row.id))
@@ -3666,6 +3673,10 @@ function readRoundState(file) {
       s.gate_fact = null
       s.state_version = 6
     }
+    if ((s.state_version || 0) < 7) {
+      s.mutation_replay = null
+      s.state_version = 7
+    }
     return s
   } catch (error) {
     die(`${p} cannot be recovered: ${(error?.message || error).toString().split('\n')[0]}`)
@@ -3678,6 +3689,10 @@ function writeRoundState(file, state) {
   if (bytes.length > ROUND_STATE_MAX) {
     die(`review history for ${file} is ${bytes.length} bytes; limit is ${ROUND_STATE_MAX}`)
   }
+  writeRoundFile(file, target, bytes)
+}
+
+function writeRoundFile(file, target, bytes) {
   mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
   const temp = `${target}.tmp-${process.pid}-${createHash('sha256').update(String(Date.now())).digest('hex').slice(0, 8)}`
   let fd = null
@@ -3696,7 +3711,60 @@ function writeRoundState(file, state) {
   }
 }
 
-const clearRoundState = (file) => { try { unlinkSync(roundStatePath(file)) } catch { /* never written */ } }
+// A single canonical answer fits in 4 MiB, but three valid answers need not fit in
+// the 8 MiB history. Store large proposals beside it, before publishing their references.
+// Derive the entire name here. A writable state file never chooses a path to read or remove.
+const mutationPrefix = (file) => '.mutation-' + createHash('sha256').update(file).digest('hex') + '-'
+const mutationBlob = (file, digest) => join(QUEUE_DIR, mutationPrefix(file) + digest + '.json')
+
+function replayForStorage(replay) {
+  const pending = replay.pending.map(({ mutation, patch_sha256 }) => {
+    if (Buffer.byteLength(JSON.stringify(mutation, null, 2)) <= 64 * 1024) {
+      return { mutation, patch_sha256 }
+    }
+    const bytes = Buffer.from(JSON.stringify(mutation))
+    if (bytes.length > FINAL_VALUE_MAX) throw new Error('mutation exceeds the canonical value limit')
+    const sha256 = createHash('sha256').update(bytes).digest('hex')
+    writeRoundFile(replay.task, mutationBlob(replay.task, sha256), bytes)
+    return { sha256, patch_sha256 }
+  })
+  return { ...replay, pending }
+}
+
+function readMutationBlob(file, digest) {
+  if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)) {
+    throw new Error('invalid mutation proposal digest')
+  }
+  const path = mutationBlob(file, digest)
+  if (!lstatSync(path).isFile()) throw new Error('mutation proposal must be a regular file')
+  const fd = openSync(path, fsFlags.O_RDONLY | fsFlags.O_NOFOLLOW | fsFlags.O_NONBLOCK)
+  try {
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || stat.size > FINAL_VALUE_MAX) throw new Error('invalid mutation proposal size')
+    const bytes = Buffer.alloc(stat.size)
+    let offset = 0
+    while (offset < bytes.length) {
+      const n = readSync(fd, bytes, offset, bytes.length - offset, null)
+      if (!n) throw new Error('incomplete mutation proposal')
+      offset += n
+    }
+    if (createHash('sha256').update(bytes).digest('hex') !== digest) {
+      throw new Error('mutation proposal digest mismatch')
+    }
+    return JSON.parse(bytes.toString('utf8'))
+  } finally { closeSync(fd) }
+}
+
+function clearRoundState(file) {
+  try { unlinkSync(roundStatePath(file)) } catch { /* never written */ }
+  if (!existsSync(QUEUE_DIR)) return
+  const prefix = mutationPrefix(file)
+  for (const name of readdirSync(QUEUE_DIR)) {
+    if (name.startsWith(prefix) && /^[0-9a-f]{64}\.json$/.test(name.slice(prefix.length))) {
+      try { unlinkSync(join(QUEUE_DIR, name)) } catch { /* best-effort cleanup after commit */ }
+    }
+  }
+}
 
 // What makes two specs "the same spec", and deliberately not byte equality. A Windows working
 // tree holds CRLF, so an editor rewriting line endings on save would trip a queue nobody
@@ -9465,6 +9533,7 @@ function restoreWeakReplaySurface(surface, baseline) {
 const weakGateAnswers = new Map()
 const weakGateKey = (f, spec, digest, patchSha256 = null) => stableJson({
   gate: f.gate_fast, timeout_ms: f.gate_fast_timeout_ms ?? null, spec: spec || null,
+  head: headCommit(), contract: specDigest(taskSpecText(spec)),
   delivery_digest: digest, patch_sha256: patchSha256,
 })
 
@@ -9808,22 +9877,33 @@ const replayableReviewFindings = (history) => openItems(history)
 // same surface after the same unmutated gate, so it costs one gate per open finding and no
 // extra baseline. A patch the new delivery no longer applies to is `unavailable`: the finding
 // goes to the reviewer as before, and nothing is passed off as proof.
-function measureExecutorMutations(mutations, f, spec, expectedDigest, reviewFindings = []) {
+function measureExecutorMutations(mutations, f, spec, expectedDigest, reviewFindings = [],
+  pending = [], checkpoint = null) {
   const results = []
   const runnable = []
   const seen = new Set()
-  for (const mutation of mutations || []) {
+  // Keep the original id for a survivor. Repeating the same edit needs one gate. Reusing
+  // its id for a different edit cannot make a caught result answer for the survivor.
+  const carried = pending.map(({ mutation }) => mutation)
+  const fresh = (mutations || []).filter((m) => !carried.some((old) =>
+    old.path === m.path && old.find === m.find && old.replace === m.replace))
+  for (const mutation of [...carried, ...fresh]) {
     const row = {
       id: mutation.id, source: 'executor', criterion_ids: mutation.criterion_ids,
       path: mutation.path, breaks: mutation.breaks,
     }
     const problem = executorMutationProblem(mutation, seen)
-      || (runnable.length >= EXECUTOR_MUTATIONS_MAX
+      || (runnable.length >= Math.min(MAX_PENDING_MUTATIONS, carried.length + EXECUTOR_MUTATIONS_MAX)
         ? `beyond the ${EXECUTOR_MUTATIONS_MAX}-mutation limit` : null)
     seen.add(mutation.id)
     results.push(problem ? { ...row, state: 'unavailable', reason: problem } : row)
     if (!problem) runnable.push({ mutation, row: results.at(-1) })
   }
+  // A process can die while any later gate runs. Until the whole batch returns, recover
+  // every admitted candidate as an untrusted proposal, including the ones still unmeasured.
+  const candidates = runnable.slice(carried.length).map(({ mutation }) =>
+    ({ mutation, patch_sha256: null }))
+  if (candidates.length && checkpoint) checkpoint([...pending, ...candidates])
   for (const finding of reviewFindings) {
     const row = {
       id: finding.id, source: 'reviewer', criterion_ids: finding.criterion_ids,
@@ -9880,12 +9960,33 @@ function measureExecutorMutations(mutations, f, spec, expectedDigest, reviewFind
     }
     return measurement
   }
-  for (const [index, { row }] of runnable.entries()) {
+  for (const [index, { row, mutation }] of runnable.entries()) {
     const result = session.mutations[index]
     const event = result?.event
     if (!event) {
       Object.assign(row, { state: 'unavailable', reason: result?.error || 'mutation unavailable' })
       continue
+    }
+    // A batch interrupted before its results were saved also left unmeasured candidates.
+    // Once caught, those edits must release their IDs before the next executor answers.
+    // Keep confirmed survivors for the reviewer even if a later gate catches them.
+    if (mutation && event.state === 'mutation-caught') {
+      const candidate = pending.findIndex((entry) =>
+        entry.mutation === mutation && entry.patch_sha256 === null)
+      if (candidate !== -1) pending.splice(candidate, 1)
+    }
+    if (mutation && event.state === 'confirmed-weak') {
+      const edit = JSON.stringify({ find: mutation.find, replace: mutation.replace })
+      row.edit = boundedUtf8HeadTail(edit, 1024).text
+      const prior = pending.find((entry) => entry.mutation === mutation ||
+        (entry.mutation.path === mutation.path && entry.patch_sha256 === event.patch_sha256))
+      if (prior) prior.patch_sha256 = event.patch_sha256
+      else {
+        if (pending.length >= MAX_PENDING_MUTATIONS) {
+          throw new Error('too many pending mutations to retain for review')
+        }
+        pending.push({ mutation, patch_sha256: event.patch_sha256 })
+      }
     }
     Object.assign(row, {
       state: event.state === 'mutation-caught' ? 'caught'
@@ -9905,7 +10006,8 @@ const renderMutationRow = (row) => `${row.id} (${row.path}) — ${row.state}` +
     ? ': the gate stayed green with it applied' : row.state === 'caught'
       ? `: the gate went red (status ${row.gate_status})` : '') +
   (row.breaks ? row.source === 'reviewer' ? `. The finding: ${row.breaks}`
-    : `. It was meant to break: ${row.breaks}` : '')
+    : `. It was meant to break: ${row.breaks}` : '') +
+  (row.edit ? `. Edit: ${row.edit}` : '')
 const executorMutationRows = (rows) => rows.filter((row) => row.source !== 'reviewer')
 const reviewMutationRows = (rows) => rows.filter((row) => row.source === 'reviewer')
 
@@ -10110,6 +10212,31 @@ function recordExecutorMutations(file, round, measurement) {
       })),
     })
   } catch { /* the measurement still reaches the executor and the reviewer */ }
+}
+
+// The executor can write the queue. Recover only proposals, never gate verdicts or evidence
+// references. They go through the same validation, disposable copy and gate as new proposals.
+// Keep the retry budget even when no executor mutation survived (a reviewer replay bought it).
+function mutationReplayForRound(saved, task, round) {
+  const replay = { task, round, retries: 0, pending: [] }
+  if (saved?.task !== task || saved.round !== round) return replay
+  if (Number.isSafeInteger(saved.retries) && saved.retries >= 0 &&
+      saved.retries <= MAX_MUTATION_RETRIES) replay.retries = saved.retries
+  if (!Array.isArray(saved.pending) || saved.pending.length > MAX_PENDING_MUTATIONS) {
+    throw new Error('invalid pending mutation count')
+  }
+  const seen = new Set()
+  for (const entry of saved.pending) {
+    const mutation = entry?.sha256 === undefined ? entry?.mutation : readMutationBlob(task, entry.sha256)
+    if (canonicalIssue(SCHEMA.delivery.properties.mutations.items, mutation) ||
+        executorMutationProblem(mutation, seen) || (entry.patch_sha256 !== null &&
+          (typeof entry.patch_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(entry.patch_sha256)))) {
+      throw new Error('invalid pending mutation proposal')
+    }
+    seen.add(mutation.id)
+    replay.pending.push({ mutation, patch_sha256: entry.patch_sha256 })
+  }
+  return replay
 }
 
 // Flatten a verdict's blocking slots into the history. `state` is the only mutable field on an
@@ -10408,9 +10535,9 @@ function runTask(file, f, profileText, opts = {}) {
   let ex = resume?.ex || null
   let gateFact = resume?.gate_fact || null // last confirmed red, handed to the next executor
   let weakVerification = resume?.weak_verification || null
-  let mutationFact = null // the engine's measurement of the last executor's own mutations
-  let measureMutations = false // set by an executor delivery that named mutations
-  let mutationRetries = 0 // executor retries bought by a surviving mutation this review round
+  let replay = mutationReplayForRound(resume?.mutation_replay, file, round + 1)
+  let mutationFact = null // measurements live only in the process that ran the gate
+  let measureMutations = replay.pending.length > 0
   let unchangedReturns = 0 // executor returns of the tree the last reviewer rejected, this round
   let unchangedFact = null // the open ids such a return could not close, for the next executor
   // The reviewer's non-blocking sightings, kept per task so the commit can carry them. The
@@ -10465,6 +10592,12 @@ function runTask(file, f, profileText, opts = {}) {
     } else {
       const open = openItems(history)
       headBeforeExecutor = headCommit()
+      // A failed retry may already have edited the delivery. Rebuild evidence on that tree
+      // before the next executor sees it. The per-invocation gate cache also serves review.
+      if (!mutationFact && replay.pending.length &&
+          effectiveMutationProof(mutationProof.effective, spec, f, deliveredPaths()).effective === 'required') {
+        mutationFact = measureExecutorMutations([], f, file, deliveryDigest(), [], replay.pending)
+      }
       const dossier = buildTaskDossier({
         spec, profile: profileText, open, files: changedFiles(), diff: taskDeliveryDiff(),
         gateEvidence: gateFact, executorClaims: ex?.claims || [], acceptanceCases,
@@ -10478,7 +10611,7 @@ function runTask(file, f, profileText, opts = {}) {
       // timeout left a green delivery in the tree, and `review` refused it as "recorded author is
       // unknown" under different-model, so judging that tree cost a fresh executor round.
       runtimeHistory.push({ round: round + 1, role: 'executor', ...launchedRuntime('executor') })
-      saveRound(file, spec, ex, history, round, how, noted, taskAccounting(), runtimeHistory,
+      saveRound(replay, file, spec, ex, history, round, how, noted, taskAccounting(), runtimeHistory,
         weakVerification, gateFact)
       ex = canonicalRepairCall('executor', [
         dossier.text,
@@ -10513,8 +10646,8 @@ function runTask(file, f, profileText, opts = {}) {
               : '')
           : '',
         mutationFact && executorMutationRows(mutationFact.results).length
-          ? '\n\nThe engine ran the fast gate outside your write boundary on each mutation you' +
-            ' returned last time, one at a time on a disposable copy of your delivery:\n\n  - ' +
+          ? '\n\nThe engine ran the fast gate outside your write boundary on executor mutations' +
+            ' from this round, one at a time on a disposable copy of your delivery:\n\n  - ' +
             executorMutationRows(mutationFact.results).map(renderMutationRow).join('\n  - ') +
             '\n\nA survived mutation means your tests do not catch it. Make each one go red,' +
             ' then return it again so the engine measures it again. Drop one only if the' +
@@ -10540,7 +10673,7 @@ function runTask(file, f, profileText, opts = {}) {
       }, null)
       mutationFact = null
       unchangedFact = null
-      measureMutations = (ex.mutations || []).length > 0 ||
+      measureMutations = replay.pending.length > 0 || (ex.mutations || []).length > 0 ||
         replayableReviewFindings(history).length > 0
       runtimeHistory[runtimeHistory.length - 1] =
         { round: round + 1, role: 'executor', ...runtimeIdentity(ex) }
@@ -10597,7 +10730,7 @@ function runTask(file, f, profileText, opts = {}) {
       if (stillOpen.length && rejectedDigest && deliveryDigest() === rejectedDigest) {
         const ids = stillOpen.map((item) => item.id)
         if (unchangedReturns >= 1) {
-          stop(file, spec, ex, history, round, how, noted, { kind: 'unchanged-twice', text:
+          stop(replay, file, spec, ex, history, round, how, noted, { kind: 'unchanged-twice', text:
             `${file} — the executor returned the tree the reviewer rejected, unchanged, twice.` +
               ` Nothing it can deliver unchanged closes ${ids.join(', ')}; no gate or reviewer ran on it.` },
             taskAccounting(), runtimeHistory, weakVerification)
@@ -10612,7 +10745,7 @@ function runTask(file, f, profileText, opts = {}) {
       // delivery is already real: the files are written and this is the earliest moment at
       // which losing the process would lose something that cost money.
       gateFact = null
-      saveRound(file, spec, ex, history, round, how, noted, taskAccounting(), runtimeHistory,
+      saveRound(replay, file, spec, ex, history, round, how, noted, taskAccounting(), runtimeHistory,
         weakVerification, gateFact)
       confirmationRuns = 0
       projectGateRetries = 0
@@ -10627,7 +10760,7 @@ function runTask(file, f, profileText, opts = {}) {
       acceptanceCases,
     })
     if (deliveryDigest() !== gateDelivery) {
-      stop(file, spec, ex, history, round, how, noted, { kind: 'gate-changed-tree', text:
+      stop(replay, file, spec, ex, history, round, how, noted, { kind: 'gate-changed-tree', text:
         `${file} — the fast gate changed the tracked delivery tree; its receipt no longer ` +
           'describes the current delivery.' },
         taskAccounting(), runtimeHistory, weakVerification)
@@ -10635,7 +10768,7 @@ function runTask(file, f, profileText, opts = {}) {
     const gatePolicy = taskGatePolicy(file, f, g, retry, confirmationRuns, projectGateRetries)
     if (gatePolicy?.output.action === 'stop') {
       if (g.out) say(g.out)
-      stop(file, spec, ex, history, round, how, noted, { kind: 'gate-policy', text:
+      stop(replay, file, spec, ex, history, round, how, noted, { kind: 'gate-policy', text:
         `${file} — project gate policy ${gatePolicy.policy.id} stopped the run: ` +
           gatePolicy.output.reason.trim() },
         taskAccounting(), runtimeHistory, weakVerification)
@@ -10645,13 +10778,13 @@ function runTask(file, f, profileText, opts = {}) {
     if (gateUnavailable) {
       say(g.out)
       gateFact = g.receipt
-      saveRound(file, spec, ex, history, round, how, noted, taskAccounting(), runtimeHistory,
+      saveRound(replay, file, spec, ex, history, round, how, noted, taskAccounting(), runtimeHistory,
         weakVerification, gateFact)
       say(`  fast gate ${g.state}; running one advisory reviewer pass without certification`)
     } else if (!g.ok) {
       if (g.state === 'timeout') {
         say(g.out)
-        stop(file, spec, ex, history, round, how, noted, { kind: 'gate-timeout', text:
+        stop(replay, file, spec, ex, history, round, how, noted, { kind: 'gate-timeout', text:
              `${file} — the fast gate TIMED OUT after ${formatTimeout(g.timeoutMs)} and was killed.` +
              ` No gate verdict exists; re-run it or adjust gate_fast_timeout_ms in .caw/CAW.md.` },
              taskAccounting(), runtimeHistory, weakVerification)
@@ -10663,12 +10796,12 @@ function runTask(file, f, profileText, opts = {}) {
       if (g.state === 'refused') {
         say(g.out)
         if (g.receipt?.manifest?.error) {
-          stop(file, spec, ex, history, round, how, noted, { kind: 'gate-evidence-refused', text:
+          stop(replay, file, spec, ex, history, round, how, noted, { kind: 'gate-evidence-refused', text:
                `${file} — the fast gate command finished with state ${g.receipt.command_state}, ` +
                `but CAW refused its evidence: ${g.receipt.manifest.error}` },
                taskAccounting(), runtimeHistory, weakVerification)
         }
-        stop(file, spec, ex, history, round, how, noted, { kind: 'gate-refused', text:
+        stop(replay, file, spec, ex, history, round, how, noted, { kind: 'gate-refused', text:
              `${file} — the fast gate DID NOT RUN: it refused to start, so nothing was tested.` +
              `\n  Clear the refusal first — it is not a defect in the delivery:  ${f.gate_fast}` },
              taskAccounting(), runtimeHistory, weakVerification)
@@ -10700,14 +10833,14 @@ function runTask(file, f, profileText, opts = {}) {
       }
       if (action === GateFailureAction.stopReview) {
         say(g.out)
-        stop(file, spec, ex, history, round, how, noted, { kind: 'review-baseline-red', text:
+        stop(replay, file, spec, ex, history, round, how, noted, { kind: 'review-baseline-red', text:
              `${file} — review baseline stayed red after one provider-free confirmation.` +
              ` No executor ran; fix or classify the gate failure, then run review again.` },
              taskAccounting(), runtimeHistory, weakVerification)
       }
       if (action === GateFailureAction.stopRetries) {
         say(g.out)
-        stop(file, spec, ex, history, round, how, noted, { kind: 'gate-red-retries', text:
+        stop(replay, file, spec, ex, history, round, how, noted, { kind: 'gate-red-retries', text:
              `${file} — gate stayed red after ${MAX_GATE_RETRIES} executor retries.` +
              ` Its output is above.` },
              taskAccounting(), runtimeHistory, weakVerification)
@@ -10716,7 +10849,7 @@ function runTask(file, f, profileText, opts = {}) {
       confirmationRuns = 0
       say(`  gate reproducibly red (executor retry ${retry}/${MAX_GATE_RETRIES})`)
       gateFact = g.receipt
-      saveRound(file, spec, ex, history, round, how, noted, taskAccounting(), runtimeHistory,
+      saveRound(replay, file, spec, ex, history, round, how, noted, taskAccounting(), runtimeHistory,
         weakVerification, gateFact)
       continue
     }
@@ -10753,17 +10886,28 @@ function runTask(file, f, profileText, opts = {}) {
     }
     if (measureMutations && !gateUnavailable) {
       measureMutations = false
-      const namedMutations = deliveryProof.effective === 'required' ? ex.mutations : []
+      const required = deliveryProof.effective === 'required'
+      const namedMutations = required && startAt !== 'gate' ? ex.mutations : []
       try { mutationFact = measureExecutorMutations(namedMutations, f, file, deliveryDigest(),
-        replayableReviewFindings(history)) }
+        replayableReviewFindings(history), required ? replay.pending : [], (pending) =>
+          saveRound({ ...replay, pending }, file, spec, ex, history, round, how, noted,
+            taskAccounting(), runtimeHistory, weakVerification, gateFact)) }
       catch (error) { die(`${file} — executor mutations: ${error?.message || error}`) }
+      const survived = mutationFact.results.filter((row) => row.state === 'survived')
+      const retryMutation = startAt !== 'gate' && survived.length > 0 &&
+        replay.retries < MAX_MUTATION_RETRIES
+      if (retryMutation) replay.retries += 1
+      // Checkpoint before diagnostics and before spending the retry. A failed reviewer can
+      // also resume from here, including after the last permitted retry.
+      if (survived.length || namedMutations?.length) {
+        saveRound(replay, file, spec, ex, history, round, how, noted, taskAccounting(), runtimeHistory,
+          weakVerification, gateFact)
+      }
       recordExecutorMutations(file, round + 1, mutationFact)
       for (const row of mutationFact.results) say(`    ${renderMutationRow(row)}`)
-      const survived = mutationFact.results.filter((row) => row.state === 'survived')
-      if (survived.length && mutationRetries < MAX_MUTATION_RETRIES) {
-        mutationRetries += 1
+      if (retryMutation) {
         say(`  ${survived.length} mutation(s) survived the gate — back to the executor` +
-          ` before review (mutation retry ${mutationRetries}/${MAX_MUTATION_RETRIES})`)
+          ` before review (mutation retry ${replay.retries}/${MAX_MUTATION_RETRIES})`)
         continue
       }
     }
@@ -10788,7 +10932,7 @@ function runTask(file, f, profileText, opts = {}) {
         reviewPolicy.output.instructions.map((item) => `- ${item}`).join('\n')
       : ''
     if (f.task_independence === 'human-review') {
-      saveRound(file, spec, ex, history, round, how, noted, taskAccounting(), runtimeHistory,
+      saveRound(replay, file, spec, ex, history, round, how, noted, taskAccounting(), runtimeHistory,
         weakVerification, gateFact)
       die(`${file} — automated task review is disabled by task_independence: human-review.\n` +
         `  The green-gate delivery is preserved. Prepare its signed review with:\n` +
@@ -10846,7 +10990,7 @@ function runTask(file, f, profileText, opts = {}) {
           ? '\n\nThe executor named mutations its tests should catch, and the engine ran the' +
             ' gate on each against this exact delivery:\n\n  - ' +
             executorMutationRows(measuredMutations).map(renderMutationRow).join('\n  - ') +
-            '\n\nA caught one is engine evidence you may cite as `executor-mutation:<id>`; it' +
+            '\n\nA caught one with a unique ID is engine evidence you may cite as `executor-mutation:<id>`; it' +
             ' does not settle a criterion by itself. Look for the mutation the executor did not name.'
           : '',
         reviewMutationRows(measuredMutations).length
@@ -11069,7 +11213,9 @@ function runTask(file, f, profileText, opts = {}) {
 
     const adj = adjudicate(history, rv.carried)
     round++
-    mutationRetries = 0
+    // An advisory pass records findings, but it never measured or certified the delivery.
+    replay = gateUnavailable ? { ...replay, round: round + 1 }
+      : mutationReplayForRound(null, file, round + 1)
     unchangedReturns = 0
     recordWeakVerification(file, round, weakVerification)
     const added = ingest(history, rv, round, weakEvents, reviewerRuntime)
@@ -11077,7 +11223,7 @@ function runTask(file, f, profileText, opts = {}) {
     // The verdict is the expensive, irreplaceable half of a round — the executor's work is in
     // the tree and can be read, a reviewer's reading of it cannot — so it goes to disk before
     // anything is printed about it.
-    saveRound(file, spec, ex, history, round, how, noted, taskAccounting(), runtimeHistory,
+    saveRound(replay, file, spec, ex, history, round, how, noted, taskAccounting(), runtimeHistory,
       weakVerification, gateFact)
     const certification = gateUnavailable ? null : recordTaskCertification({
       task: file,
@@ -11098,7 +11244,7 @@ function runTask(file, f, profileText, opts = {}) {
     sayRound(round, round - startRound, adj, added, nowOpen, (rv.noted || []).length, taskAccounting())
 
     if (gateUnavailable) {
-      stop(file, spec, ex, history, round, how, noted, { kind: 'advisory-review', text:
+      stop(replay, file, spec, ex, history, round, how, noted, { kind: 'advisory-review', text:
         `${file} — advisory review finished after the fast gate was ${g.state}. ` +
         `The delivery is not certified or committed.` }, taskAccounting(), runtimeHistory,
         weakVerification, gateFact)
@@ -11115,7 +11261,7 @@ function runTask(file, f, profileText, opts = {}) {
     const stalled = round >= 2 && !adj.closed.length && !adj.withdrawn.length && adj.given > 0
     if (stalled || round - startRound >= rounds) {
       // `stop` prints the open items itself, so this branch does not.
-      stop(file, spec, ex, history, round, how, noted, stalled
+      stop(replay, file, spec, ex, history, round, how, noted, stalled
         ? { kind: 'stalled', text: `${file} — round ${round} closed none of the ${adj.given}` +
           ` item(s) it was handed. Another reading is not what is missing.` }
         : { kind: 'round-cap', text: rounds === 1
@@ -11155,10 +11301,10 @@ function runTask(file, f, profileText, opts = {}) {
 // `ex` is saved too, and from BEFORE the reviewer runs, because a round killed after the
 // executor still leaves its work in the tree: without this, a later `review` that approves would
 // commit that work under the previous round's summary.
-function saveRound(file, spec, ex, history, round, how, noted, taskAccounting, runtimeHistory = [],
+function saveRound(replay, file, spec, ex, history, round, how, noted, taskAccounting, runtimeHistory = [],
   weakVerification = null, gateFact = null) {
   writeRoundState(file, {
-    state_version: 6,
+    state_version: 7,
     spec_digest: specDigest(spec),
     round,
     history,
@@ -11171,6 +11317,7 @@ function saveRound(file, spec, ex, history, round, how, noted, taskAccounting, r
     project_policies: projectPolicySnapshot(),
     weak_verification: weakVerification,
     gate_fact: gateFact,
+    mutation_replay: replayForStorage(replay),
     // Kept so that a `review` which approves has a delivery to commit. A hand-finished task has
     // no executor of its own, and a commit with an empty summary line is one nobody can read
     // back later.
@@ -11179,10 +11326,10 @@ function saveRound(file, spec, ex, history, round, how, noted, taskAccounting, r
 }
 
 // `why` is the sentence, or `{ kind, text }` when the stop is one `autopilot` can tell apart.
-function stop(file, spec, ex, history, round, how, noted, why,
+function stop(replay, file, spec, ex, history, round, how, noted, why,
   taskAccounting = zeroAccounting(), runtimeHistory = [], weakVerification = null,
   gateFact = null) {
-  saveRound(file, spec, ex, history, round, how, noted, taskAccounting, runtimeHistory,
+  saveRound(replay, file, spec, ex, history, round, how, noted, taskAccounting, runtimeHistory,
     weakVerification, gateFact)
   const open = openItems(history)
   const { kind = 'decision', text } = typeof why === 'string' ? { text: why } : why

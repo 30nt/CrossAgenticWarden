@@ -131,6 +131,20 @@ weak finding then blocks the task on a test gap that does not exist. Within one 
 engine asks a weak gate once per exact delivery digest and patch: a green baseline and a caught
 or surviving mutation are reused, a red, timed-out or refused run is asked again.
 
+Before running a batch, CAW checkpoints the admitted executor edits in the task's round state.
+If the process stops mid-batch, the next invocation can replay every candidate. When the batch
+finishes, CAW keeps the surviving edits and their patch digests for review.
+`round` replays the edits before the next executor call. After a green fast gate,
+both `round` and `review` check the edit on the current delivery even if the executor omitted it.
+Only a measured result can support a review. An edit that no longer applies is reported as
+unavailable. The two mutation retries are shared across invocations and gate confirmations.
+An advisory review during a gate outage carries both the edits and the retry count forward.
+
+CAW retains up to 24 proposals (eight per delivery across the initial attempt and two retries).
+Proposals larger than 64 KiB are stored beside the 8 MiB round history in task-specific files
+of at most 4 MiB each. CAW checks their SHA-256 digests on read. A missing or corrupt file stops
+resumption. A matching digest still requires the engine to measure the edit.
+
 ```bash
 while IFS= read -r id; do [ -n "$id" ] && printf '%s\n' "$id"; done \
   <<< "$CAW_GATE_REQUIRED_CHECKS"
